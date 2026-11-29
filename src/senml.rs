@@ -1,0 +1,375 @@
+//! SenML (RFC 8428): self-describing sensor measurements. A pack is an
+//! array of records; each says what it measures (its name), in what (its
+//! unit), when, and the value, with base fields carrying what records
+//! share. JSON (`application/senml+json`) and CBOR (`application/senml+cbor`,
+//! integer labels) are both read.
+//!
+//! Resolution follows §4.6: name = bn + n, time = bt + t (a resolved time
+//! under 2^28 is relative to now), value = bv + v, sum = bs + s, unit = u,
+//! else bu. A record carries exactly one of v, vs, vb, vd or s. A field this
+//! reader does not know whose label ends in `_` must be understood, so the
+//! pack is refused, as is a `bver` newer than 10.
+
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const MAX_RECORDS: usize = 1000;
+const SUPPORTED_VERSION: i64 = 10;
+const RELATIVE_LIMIT: f64 = 268_435_456.0; // 2^28 s
+
+/// One resolved measurement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reading {
+    /// The resolved name, bn + n (`urn:dev:sensor-7:temperature`).
+    pub name: String,
+    /// The record's own part of the name, n (else the last segment of bn):
+    /// what is measured (`temperature`).
+    pub quantity: String,
+    pub unit: Option<String>,
+    pub value: Measured,
+    /// Unix time in nanoseconds.
+    pub time_ns: u128,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Measured {
+    Number(f64),
+    /// A sum (s): a counter.
+    Sum(f64),
+    /// String, boolean or data values: kept for completeness, not exported.
+    Other,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Error(pub String);
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SenML: {}", self.0)
+    }
+}
+
+fn err<T>(m: impl Into<String>) -> Result<T, Error> {
+    Err(Error(m.into()))
+}
+
+/// A record's fields under their JSON labels (CBOR's integer labels are
+/// translated to these).
+type Fields = BTreeMap<String, Value>;
+
+const CBOR_LABELS: [(i64, &str); 15] = [
+    (-1, "bver"),
+    (-2, "bn"),
+    (-3, "bt"),
+    (-4, "bu"),
+    (-5, "bv"),
+    (-6, "bs"),
+    (0, "n"),
+    (1, "u"),
+    (2, "v"),
+    (3, "vs"),
+    (4, "vb"),
+    (5, "s"),
+    (6, "t"),
+    (7, "ut"),
+    (8, "vd"),
+];
+
+pub fn parse_json(body: &[u8]) -> Result<Vec<Fields>, Error> {
+    let v: Value = serde_json::from_slice(body).map_err(|e| Error(format!("not JSON: {e}")))?;
+    let Value::Array(records) = v else { return err("a pack is a JSON array of records") };
+    records
+        .into_iter()
+        .map(|r| match r {
+            Value::Object(o) => Ok(o.into_iter().collect()),
+            _ => err("a record is a JSON object"),
+        })
+        .collect()
+}
+
+pub fn parse_cbor(body: &[u8]) -> Result<Vec<Fields>, Error> {
+    use base64::Engine;
+    use ciborium::value::Value as C;
+    let v: C = ciborium::de::from_reader(body).map_err(|e| Error(format!("not CBOR: {e}")))?;
+    let C::Array(records) = v else { return err("a pack is a CBOR array of records") };
+    let mut out = Vec::with_capacity(records.len());
+    for r in records {
+        let C::Map(pairs) = r else { return err("a record is a CBOR map") };
+        let mut f = Fields::new();
+        for (k, v) in pairs {
+            let label = match &k {
+                C::Integer(i) => {
+                    let i: i64 = (*i).try_into().map_err(|_| Error("CBOR label out of range".into()))?;
+                    match CBOR_LABELS.iter().find(|(n, _)| *n == i) {
+                        Some((_, l)) => l.to_string(),
+                        // Negative labels below -255 are must-understand (RFC 8428 §6).
+                        None if i < -255 => return err(format!("must-understand CBOR label {i}")),
+                        None => continue,
+                    }
+                }
+                C::Text(t) => t.clone(),
+                _ => return err("CBOR label is neither an integer nor text"),
+            };
+            let jv = match v {
+                C::Integer(i) => {
+                    let n: i128 = i.into();
+                    serde_json::Number::from_f64(n as f64).map(Value::Number).unwrap_or(Value::Null)
+                }
+                C::Float(x) => serde_json::Number::from_f64(x).map(Value::Number).unwrap_or(Value::Null),
+                C::Text(t) => Value::String(t),
+                C::Bool(b) => Value::Bool(b),
+                // vd is a byte string in CBOR, base64url in JSON.
+                C::Bytes(b) => Value::String(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)),
+                C::Null => Value::Null,
+                _ => return err(format!("unsupported CBOR value for {label}")),
+            };
+            f.insert(label, jv);
+        }
+        out.push(f);
+    }
+    Ok(out)
+}
+
+const KNOWN: [&str; 15] = ["bver", "bn", "bt", "bu", "bv", "bs", "n", "u", "v", "vs", "vb", "s", "t", "ut", "vd"];
+
+fn num(f: &Fields, k: &str) -> Result<Option<f64>, Error> {
+    match f.get(k) {
+        None => Ok(None),
+        Some(Value::Number(n)) => n.as_f64().filter(|x| x.is_finite()).map(Some).ok_or_else(|| Error(format!("{k} is not a finite number"))),
+        Some(_) => err(format!("{k} is not a number")),
+    }
+}
+
+fn text<'a>(f: &'a Fields, k: &str) -> Result<Option<&'a str>, Error> {
+    match f.get(k) {
+        None => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(_) => err(format!("{k} is not a string")),
+    }
+}
+
+/// RFC 8428 §4.5.1: names start with a letter or digit, then letters,
+/// digits and `-:./_`.
+fn valid_name(n: &str) -> bool {
+    let b = n.as_bytes();
+    !b.is_empty()
+        && b.len() <= 256
+        && b[0].is_ascii_alphanumeric()
+        && b.iter().all(|&c| c.is_ascii_alphanumeric() || b"-:./_".contains(&c))
+}
+
+fn valid_unit(u: &str) -> bool {
+    !u.is_empty() && u.len() <= 32 && u.bytes().all(|c| c.is_ascii_alphanumeric() || b"%/._-".contains(&c))
+}
+
+fn now() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+/// The measurement a name is of: the record's own n, else the last segment
+/// of the base name.
+fn quantity_of(n: Option<&str>, bn: &str) -> String {
+    match n.filter(|n| !n.is_empty()) {
+        Some(n) => n.to_string(),
+        None => bn.trim_end_matches([':', '/', '.', '_', '-']).rsplit([':', '/', '.']).next().unwrap_or("").to_string(),
+    }
+}
+
+/// Resolves a pack into readings.
+pub fn resolve(records: Vec<Fields>) -> Result<Vec<Reading>, Error> {
+    if records.len() > MAX_RECORDS {
+        return err(format!("{} records: at most {MAX_RECORDS} per pack", records.len()));
+    }
+    let (mut bn, mut bt, mut bu, mut bv, mut bs) = (String::new(), 0.0, None::<String>, 0.0, 0.0);
+    let now = now();
+    let mut out = Vec::with_capacity(records.len());
+    for (i, f) in records.iter().enumerate() {
+        let at = |m: String| Error(format!("record {i}: {m}"));
+        for k in f.keys() {
+            if k.ends_with('_') && !KNOWN.contains(&k.as_str()) {
+                return Err(at(format!("must-understand field {k:?}")));
+            }
+        }
+        if let Some(v) = num(f, "bver").map_err(|e| at(e.0))? {
+            if v > SUPPORTED_VERSION as f64 {
+                return Err(at(format!("bver {v} is newer than {SUPPORTED_VERSION}")));
+            }
+        }
+        if let Some(n) = text(f, "bn").map_err(|e| at(e.0))? {
+            bn = n.to_string();
+        }
+        if let Some(t) = num(f, "bt").map_err(|e| at(e.0))? {
+            bt = t;
+        }
+        if let Some(u) = text(f, "bu").map_err(|e| at(e.0))? {
+            bu = Some(u.to_string());
+        }
+        if let Some(v) = num(f, "bv").map_err(|e| at(e.0))? {
+            bv = v;
+        }
+        if let Some(s) = num(f, "bs").map_err(|e| at(e.0))? {
+            bs = s;
+        }
+        let kinds = ["v", "vs", "vb", "vd", "s"].iter().filter(|k| f.contains_key(**k)).count();
+        if kinds == 0 {
+            // A record of base fields only.
+            if f.keys().all(|k| k.starts_with('b')) {
+                continue;
+            }
+            return Err(at("no value (v, vs, vb, vd or s)".into()));
+        }
+        if kinds > 1 {
+            return Err(at("more than one value".into()));
+        }
+        let n = text(f, "n").map_err(|e| at(e.0))?;
+        let name = format!("{bn}{}", n.unwrap_or(""));
+        if !valid_name(&name) {
+            return Err(at(format!("name {name:?} is not a SenML name")));
+        }
+        let unit = match text(f, "u").map_err(|e| at(e.0))? {
+            Some(u) => Some(u.to_string()),
+            None => bu.clone(),
+        };
+        if let Some(u) = &unit {
+            if !valid_unit(u) {
+                return Err(at(format!("unit {u:?} is not a SenML unit")));
+            }
+        }
+        let mut t = bt + num(f, "t").map_err(|e| at(e.0))?.unwrap_or(0.0);
+        if t < RELATIVE_LIMIT {
+            t += now;
+        }
+        if !(0.0..1e11).contains(&t) {
+            return Err(at(format!("time {t} is out of range")));
+        }
+        let value = if let Some(v) = num(f, "v").map_err(|e| at(e.0))? {
+            Measured::Number(bv + v)
+        } else if let Some(s) = num(f, "s").map_err(|e| at(e.0))? {
+            Measured::Sum(bs + s)
+        } else {
+            Measured::Other
+        };
+        out.push(Reading {
+            quantity: quantity_of(n, &bn),
+            name,
+            unit,
+            value,
+            time_ns: (t * 1e9) as u128,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn json(s: &str) -> Result<Vec<Reading>, Error> {
+        resolve(parse_json(s.as_bytes())?)
+    }
+
+    #[test]
+    fn rfc8428_multiple_datapoints_example_resolves() {
+        // RFC 8428 §5.1.2, abridged.
+        let r = json(
+            r#"[{"bn":"urn:dev:ow:10e2073a01080063:","bt":1.320067464e+09,"bu":"%RH","v":20},
+                {"u":"lon","v":24.30621},{"u":"lat","v":60.07965},
+                {"t":60,"v":20.3},{"u":"lon","t":60,"v":24.30622},
+                {"u":"lat","t":60,"v":60.07965},{"t":120,"v":20.7}]"#,
+        )
+        .unwrap();
+        assert_eq!(r.len(), 7);
+        assert_eq!(r[0].name, "urn:dev:ow:10e2073a01080063:");
+        assert_eq!(r[0].unit.as_deref(), Some("%RH"));
+        assert_eq!(r[0].value, Measured::Number(20.0));
+        assert_eq!(r[0].time_ns, 1_320_067_464_000_000_000);
+        assert_eq!(r[1].unit.as_deref(), Some("lon"));
+        assert_eq!(r[3].time_ns, 1_320_067_524_000_000_000);
+        assert_eq!(r[6].unit.as_deref(), Some("%RH"), "bu applies again");
+    }
+
+    #[test]
+    fn an_environment_sensor_describes_itself() {
+        let r = json(
+            r#"[{"bn":"urn:dev:sensor-7:","n":"temperature","u":"Cel","v":21.5},
+                {"n":"humidity","u":"%RH","v":41.2},
+                {"n":"co2","u":"ppm","v":612},
+                {"n":"pressure","u":"Pa","v":101325}]"#,
+        )
+        .unwrap();
+        let q: Vec<_> = r.iter().map(|x| (x.quantity.as_str(), x.unit.as_deref().unwrap())).collect();
+        assert_eq!(q, [("temperature", "Cel"), ("humidity", "%RH"), ("co2", "ppm"), ("pressure", "Pa")]);
+        assert_eq!(r[0].name, "urn:dev:sensor-7:temperature");
+        // No time: now.
+        let now_ns = (now() * 1e9) as u128;
+        assert!(r[0].time_ns.abs_diff(now_ns) < 5_000_000_000);
+    }
+
+    #[test]
+    fn base_values_sums_and_relative_times() {
+        let r = json(r#"[{"bn":"m:","bv":100,"bs":1000,"n":"a","v":5},{"n":"e","s":2},{"n":"r","v":1,"t":-30}]"#).unwrap();
+        assert_eq!(r[0].value, Measured::Number(105.0));
+        assert_eq!(r[1].value, Measured::Sum(1002.0));
+        let now_ns = (now() * 1e9) as u128;
+        assert!((now_ns - r[2].time_ns).abs_diff(30_000_000_000) < 5_000_000_000, "30 s ago");
+        assert_eq!(r[1].quantity, "e");
+        assert_eq!(json(r#"[{"bn":"urn:dev:s1:temp","v":1}]"#).unwrap()[0].quantity, "temp", "from the base name");
+    }
+
+    #[test]
+    fn other_values_are_kept_but_not_numbers() {
+        let r = json(r#"[{"n":"door","vb":true},{"n":"label","vs":"lab"},{"n":"blob","vd":"AAE"}]"#).unwrap();
+        assert!(r.iter().all(|x| x.value == Measured::Other));
+    }
+
+    #[test]
+    fn what_cannot_be_understood_is_refused() {
+        for (pack, why) in [
+            (r#"{"n":"a","v":1}"#, "array"),
+            (r#"[{"n":"a"}]"#, "no value"),
+            (r#"[{"n":"a","v":1,"vs":"x"}]"#, "more than one"),
+            (r#"[{"n":"a","v":"1"}]"#, "not a number"),
+            (r#"[{"n":"a b","v":1}]"#, "not a SenML name"),
+            (r#"[{"n":"-a","v":1}]"#, "not a SenML name"),
+            (r#"[{"n":"a","u":"C el","v":1}]"#, "unit"),
+            (r#"[{"n":"a","v":1,"foo_":1}]"#, "must-understand"),
+            (r#"[{"bver":11,"n":"a","v":1}]"#, "newer"),
+            (r#"[{"n":"a","v":1,"t":1e12}]"#, "out of range"),
+        ] {
+            let e = json(pack).unwrap_err();
+            assert!(e.0.contains(why), "{pack}: {e}");
+        }
+        assert!(json(r#"[{"n":"a","v":1,"comment":"ignored"}]"#).is_ok(), "an unknown field without _ is ignored");
+        let many = format!("[{}]", vec![r#"{"n":"a","v":1}"#; MAX_RECORDS + 1].join(","));
+        assert!(json(&many).unwrap_err().0.contains("at most"));
+    }
+
+    #[test]
+    fn cbor_with_integer_labels_reads_as_json_does() {
+        use ciborium::value::Value as C;
+        let pack = C::Array(vec![
+            C::Map(vec![
+                (C::Integer((-2).into()), C::Text("urn:dev:sensor-7:".into())),
+                (C::Integer(0.into()), C::Text("temperature".into())),
+                (C::Integer(1.into()), C::Text("Cel".into())),
+                (C::Integer(2.into()), C::Float(21.5)),
+            ]),
+            C::Map(vec![(C::Integer(0.into()), C::Text("co2".into())), (C::Integer(1.into()), C::Text("ppm".into())), (C::Integer(2.into()), C::Integer(612.into()))]),
+            C::Map(vec![(C::Integer(0.into()), C::Text("raw".into())), (C::Integer(8.into()), C::Bytes(vec![0, 1]))]),
+        ]);
+        let mut buf = Vec::new();
+        ciborium::ser::into_writer(&pack, &mut buf).unwrap();
+        let r = resolve(parse_cbor(&buf).unwrap()).unwrap();
+        assert_eq!(r[0].name, "urn:dev:sensor-7:temperature");
+        assert_eq!(r[0].value, Measured::Number(21.5));
+        assert_eq!(r[1].value, Measured::Number(612.0));
+        assert_eq!(r[1].name, "urn:dev:sensor-7:co2", "bn carries over");
+        assert_eq!(r[2].value, Measured::Other);
+
+        let mut must = Vec::new();
+        let bad = C::Array(vec![C::Map(vec![(C::Integer((-300).into()), C::Integer(1.into())), (C::Integer(2.into()), C::Integer(1.into()))])]);
+        ciborium::ser::into_writer(&bad, &mut must).unwrap();
+        assert!(parse_cbor(&must).unwrap_err().0.contains("must-understand"));
+    }
+}

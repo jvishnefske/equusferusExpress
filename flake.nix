@@ -39,9 +39,9 @@
           inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.equus-express ];
           packages = with pkgs; [
             cargo rustc clippy rustfmt rust-analyzer
-            # tests/e2e/run.sh: SoftHSM, openssl, Traefik, Python for the
+            # tests/e2e/run.sh: SoftHSM, openssl, Traefik, otelcol, Python for the
             # test OIDC provider and clients (zenohd: set ZENOHD).
-            softhsm openssl traefik
+            softhsm openssl traefik opentelemetry-collector-contrib
             (python3.withPackages (p: [ p.websockets p.cryptography ]))
           ];
           SOFTHSM_MODULE = "${pkgs.softhsm}/lib/softhsm/libsofthsm2.so";

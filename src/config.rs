@@ -40,6 +40,10 @@ pub struct Config {
     /// it /ros answers 503.
     pub rosbridge: Option<url::Url>,
     pub pkcs11: Pkcs11Config,
+    /// EQUUS_OTLP_ENDPOINT / EQUUS_OTLP_HEADERS: where SenML readings go as
+    /// OpenTelemetry metrics (OTLP/HTTP). Without it they are only kept as
+    /// the latest value per sensor.
+    pub otlp: Option<crate::otlp::OtlpConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -156,6 +160,13 @@ impl Config {
                 .map(|s| s.split(',').map(|e| e.trim().to_string()).filter(|e| !e.is_empty()).collect())
                 .unwrap_or_default(),
             rosbridge,
+            otlp: match var("EQUUS_OTLP_ENDPOINT") {
+                Some(e) => Some(crate::otlp::OtlpConfig {
+                    url: crate::otlp::metrics_url(&e)?,
+                    headers: crate::otlp::parse_headers(&var("EQUUS_OTLP_HEADERS").unwrap_or_default())?,
+                }),
+                None => None,
+            },
             pkcs11: Pkcs11Config {
                 module: required("EQUUS_PKCS11_MODULE")?.into(),
                 token: var("EQUUS_PKCS11_TOKEN"),

@@ -17,6 +17,7 @@
 <nav>
   <button data-tab="status" class="on">Status</button>
   <button data-tab="devices">Devices</button>
+  <button data-tab="sensors">Sensors</button>
   <button data-tab="keys">Keys</button>
   <button data-tab="audit">Audit</button>
 </nav>
@@ -30,6 +31,12 @@
     <tbody id="device-rows"></tbody></table>
     <h2 id="telemetry-title" hidden>Telemetry</h2>
     <pre id="telemetry"></pre>
+  </section>
+
+  <section id="sensors" hidden>
+    <p class="muted">The latest SenML reading of each sensor; the history goes to Grafana over OTLP.</p>
+    <table><thead><tr><th>Device</th><th>Quantity</th><th>Value</th><th>Unit</th><th>Time</th><th>SenML name</th></tr></thead>
+    <tbody id="sensor-rows"></tbody></table>
   </section>
 
   <section id="keys" hidden>
