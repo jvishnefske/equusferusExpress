@@ -2,7 +2,7 @@
 
 **Automation Engineers, are you tired of the complexity of managing and monitoring your custom industrial devices running critical batch processes?** ⚙️
 
-Equus Express provides a framework for device registration. Take control of your industrial IoT deployment with confidence. ✨
+Equus Express gives devices and people one secure front door. Take control of your industrial IoT deployment with confidence. ✨
 
 ## Badges
 
@@ -13,71 +13,214 @@ Equus Express provides a framework for device registration. Take control of your
 [![SonarCloud Quality Gate](https://sonarcloud.io/api/project_badges/measure?project=jvishnefske_equusExpress&metric=ncloc)](https://sonarcloud.io/dashboard?id=jvishnefske_equusExpress)
 [![SonarCloud Quality Gate](https://sonarcloud.io/api/project_badges/measure?project=jvishnefske_equusExpress&metric=vulnerabilities)](https://sonarcloud.io/dashboard?id=jvishnefske_equusExpress)
 
+## What it is
 
-## Getting Started 🚀
-
-# Certificate Provisioning System Setup Guide 📜
-
-This guide walks you through setting up a complete certificate provisioning system for Raspberry Pi devices 🍓 with FastAPI.
-
-## Architecture Overview 🏗️
-
-1.  **API Server** 🖥️ (HTTP) - Handles public key registration, telemetry, and device management. Designed to run behind a reverse proxy (e.g., Traefik) that handles HTTPS/SSL.
-2.  **Device Client** 🔌 - Automatically generates an RSA public/private key pair on first run and registers its public key with the server. Sends telemetry and status updates.
-3.  **Web Dashboard** 📊 - A simple web interface provided by the server to view connected devices and their telemetry.
-
-## Prerequisites 🛠️
-
-### Server Requirements 💻
--   Python 3.8+
--   SQLite3
--   Network access for clients (typically via a proxy)
-
-### Client Requirements 📱
--   Python 3.8+
--   `cryptography` library for key generation
--   Network connectivity to the server (or proxy)
-
-## Docker Compose Environment Variables 🐳
-
-For Docker Compose deployments, environment variables (e.g., `HOSTNAME`, `LETSENCRYPT_EMAIL`, `CF_API_KEY`) can be configured by creating a `.env` file in the same directory as your `docker-compose.yml`. Docker Compose automatically loads variables from this file.
-
-
-## Getting Started
-
-### 1. Install Dependencies 📦
-
-Install the required Python packages using `uv`:
-
-```bash
-uv pip install .[dev] # Install main and development dependencies from pyproject.toml
-```
-
-### 2. Run the Server ▶️
-
-The server runs on HTTP (default port 8000) and is designed to be placed behind an SSL-terminating proxy like Traefik.
-
-```bash
-uv run python3 -m equus_express.server
-```
-
-Once running, you can access the server's health check at `http://localhost:8000/health`. ✅
-
-### 3. Run the Client ▶️
-
-The client will generate a new RSA key pair in `~/.equus_express/keys/` on its first run and register its public key with the server.
-
-```bash
-uv run python3 -m equus_express.client http://localhost:8000 [your_device_id]
-```
-Replace `http://localhost:8000` with the actual URL of your server (or proxy). `[your_device_id]` is optional; if not provided, it defaults to your hostname.
-
-### 4. View the Dashboard 🌐
-
-Open your web browser to access the device dashboard:
+`equus-express` is one Rust server on one TLS port:
 
 ```
-http://localhost:8000/dashboard
+                       ┌──────────────────────── equus-express :8443 (TLS) ─────────────────────────┐
+ device (client cert) ─┤ mTLS ──┐                                                                    │
+                       │        ├─ who ─ policy (MAC) ─┬─ /api/...        device API, admin reads     │
+ browser (OIDC login) ─┤ cookie ┤          │           ├─ /admin          admin interface             │
+ tool (bearer JWT)    ─┤ bearer ┘        audit         ├─ /api/subtle/... keys in a PKCS#11 token ────┼─ TPM / HSM
+                       │                               ├─ /zenoh  (WS) ── own Zenoh session ──────────┼─ zenohd
+                       │                               └─ /ros    (WS) ── per-client upstream ────────┼─ rosbridge
+                       └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
-This dashboard will display registered devices and their latest telemetry data. 📈
+* **One port for devices and people.** A device presents a client certificate
+  that chains to `EQUUS_CLIENT_CA`, and it is the device its certificate's
+  common name names. A person signs in with OpenID Connect (authorization
+  code + PKCE, then an HttpOnly session cookie) or sends a bearer JWT. Both
+  arrive on the same port; a connection without a certificate goes on to
+  OIDC.
+* **Mandatory access control.** Every request goes through the policy
+  (`EQUUS_POLICY`): no grant, no access, and a deny always wins. Every
+  decision is kept in the audit trail (`/admin`, `/api/admin/audit`).
+* **Zenoh and ROS are terminated here.** `/zenoh` and `/ros` are WebSockets
+  whose every operation is read and checked before anything reaches zenohd
+  or rosbridge, so the policy can be as fine as one key expression or one
+  topic, and the admin sees each decision.
+* **Keys stay in hardware.** `/api/subtle/...` is a SubtleCrypto-shaped API
+  over keys in a PKCS#11 token (a TPM through tpm2-pkcs11, or an HSM),
+  through middleware's `SecureChip` trait: generateKey, sign, verify,
+  digest, and certificate signing requests. There is no exportKey.
+
+The Python package in `src/equus_express` is the device agent (`client.py`):
+it now authenticates with its client certificate.
+
+## Settings
+
+All settings are environment variables; none has a default that names a
+deployment.
+
+| variable | | |
+|---|---|---|
+| `EQUUS_LISTEN` | `0.0.0.0:8443` | the one port |
+| `EQUUS_TLS_CERT`, `EQUUS_TLS_KEY` | required | the server's certificate chain and key (PEM) |
+| `EQUUS_CLIENT_CA` | off | the CA bundle device certificates chain to; without it no certificate is asked for |
+| `EQUUS_POLICY` | required | the policy (TOML), below |
+| `EQUUS_PKCS11_MODULE` | required | the token's PKCS#11 module, e.g. `/usr/lib/x86_64-linux-gnu/pkcs11/libtpm2_pkcs11.so` |
+| `EQUUS_PKCS11_TOKEN` | the only one | the token's label |
+| `EQUUS_PKCS11_PIN_FILE` (or `_PIN`) | required | the user PIN |
+| `EQUUS_PUBLIC_URL` | — | how browsers reach this server (`https://...`); the OIDC redirect URI is `<url>/auth/callback`, and cookie requests must come from its origin |
+| `EQUUS_OIDC_ISSUER` | off | the OpenID Connect issuer; everything else (endpoints, keys) comes from its discovery document |
+| `EQUUS_OIDC_CLIENT_ID`, `EQUUS_OIDC_CLIENT_SECRET` | — | the client registered with the issuer (the secret only for a confidential client; PKCE is used either way) |
+| `EQUUS_OIDC_AUDIENCE` | the client id | the `aud` bearer tokens must carry |
+| `EQUUS_OIDC_SCOPES` | `openid profile email` | add `groups` if the issuer offers it |
+| `EQUUS_OIDC_GROUPS_CLAIM` | `groups` | the claim `group:` rules match; a dotted path reaches into objects (`realm_access.roles`) |
+| `EQUUS_SESSION_HOURS` | `8` | how long a browser login lasts |
+| `EQUUS_ZENOH_CONNECT` | off | zenohd endpoint(s), e.g. `tcp/127.0.0.1:7447`; connected in the background, retried |
+| `EQUUS_ROSBRIDGE_URL` | off | rosbridge_server's WebSocket, `ws://...` |
+| `EQUUS_DB` | `/var/lib/equus-express/equus.db` | the device registry (SQLite) |
+
+Register the client with your issuer with redirect URI
+`<EQUUS_PUBLIC_URL>/auth/callback`. Bearer tokens must be JWTs signed with an
+asymmetric algorithm (RS\*, PS\*, ES256/384, EdDSA); opaque access tokens and
+HMAC-signed tokens are refused.
+
+## Policy
+
+```toml
+[[grant]]
+who = ["group:equus-admins"]          # *, anonymous, device:<glob>, user:<sub>, email:<glob>, group:<name>
+roles = ["admin", "keys-admin"]       # admin, keys, keys-admin, device
+key_sign = ["slot-*"]                 # which token keys they may sign with
+zenoh_put = ["**"]                    # key expressions
+zenoh_sub = ["**"]
+zenoh_get = ["**"]
+ros_publish = ["**"]                  # ROS names, without the leading /
+ros_subscribe = ["**"]
+ros_call = ["**"]                     # services and action goals
+ros_serve = []                        # services this caller may provide
+
+[[grant]]
+who = ["device:sensor-*"]
+roles = ["device"]
+zenoh_put = ["devices/${device}/**"]  # ${device}: the caller's certificate CN
+zenoh_sub = ["devices/${device}/cmd/**"]
+
+[[deny]]                              # a deny wins over every grant
+who = ["*"]
+zenoh_put = ["@/**"]
+```
+
+A request is covered when a rule's key expression *includes* all of it, so
+subscribing to `a/**` needs a rule that includes `a/**`, not merely `a/b`.
+`${device}` and `${user}` stand for the caller's device id or subject; a rule
+using one does not apply to a caller whose name is not one plain key
+segment, so a crafted name cannot widen it. A worked example is in
+`deploy/policy.example.toml`.
+
+## The terminated WebSockets
+
+**`/zenoh`**: JSON text frames; the server's own Zenoh session carries them out.
+
+```json
+{"op":"put","key":"devices/sensor-7/temp","value":"21.5"}       // "encoding":"base64" for bytes
+{"op":"delete","key":"devices/sensor-7/temp"}
+{"op":"subscribe","id":1,"key":"devices/**"}
+{"op":"unsubscribe","id":1}
+{"op":"get","id":2,"key":"devices/**","timeout_ms":2000}
+```
+
+answered with `ok`, `sample`, `reply`, `reply_error`, `done` and `error`
+(`{"op":"error","id":2,"error":"forbidden","message":"..."}`). A reply to a
+`get` is passed on only if the caller may read its key too. At most 64
+subscriptions per connection; a client too slow to read its samples loses
+the newest (counted on the status page) rather than holding up the rest.
+
+**`/ros`**: rosbridge v2. Each client gets its own upstream connection to
+rosbridge_server; each operation it sends is checked first:
+`advertise`/`publish` against `ros_publish`, `subscribe` against
+`ros_subscribe`, `call_service` and `send_action_goal` against `ros_call`,
+`advertise_service` against `ros_serve`. A refused operation is answered with
+a rosbridge `status` error and goes no further. Anything the server cannot
+read whole is refused: binary (CBOR/BSON) frames, `fragment`, `png`, and
+rosauth's `auth` (the connection is already authenticated).
+
+Browsers authenticate WebSockets with their session cookie; the handshake
+must carry this server's `Origin`. Tools can send `Authorization: Bearer`, or
+connect with a device certificate.
+
+## Keys: a remote SubtleCrypto
+
+`static/subtle-remote.js` exports `RemoteSubtle`, whose methods mirror
+[SubtleCrypto](https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto)
+with the keys in the server's token:
+
+```js
+import { RemoteSubtle } from "/static/subtle-remote.js";
+const subtle = new RemoteSubtle();
+const { privateKey, publicKey } = await subtle.generateKey(
+  { name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
+const sig = await subtle.sign({ name: "ECDSA", hash: "SHA-256" }, privateKey, data);  // ArrayBuffer, raw r||s
+const ok  = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" },
+  await subtle.importPublicKey(publicKey), sig, data);                                 // verified locally
+const pem = await subtle.csr(privateKey, { commonName: "gateway-1" }, { dns: ["gateway-1.lan"] });
+```
+
+| endpoint | SubtleCrypto | needs |
+|---|---|---|
+| `GET /api/subtle/keys` | — (lists the token's keys) | role `keys` or `keys-admin` |
+| `POST /api/subtle/generateKey` | `generateKey` | role `keys-admin`; ECDSA P-256; `extractable` must be `false` |
+| `POST /api/subtle/sign` | `sign` | `key_sign` on the key id |
+| `POST /api/subtle/verify` | `verify` | role `keys` or `keys-admin` |
+| `POST /api/subtle/digest` | `digest` | signed in |
+| `POST /api/subtle/csr` | — (PKCS#10, signed in the token) | `key_sign` on the key id |
+| `POST /api/subtle/exportKey`, `importKey`, `wrapKey`, `deriveBits`, ... | | always `NotSupportedError` |
+
+Data is base64url in JSON; errors carry WebCrypto's DOMException names
+(`NotSupportedError`, `DataError`, `NotFoundError`, `OperationError`). Keys
+are made on the token as sensitive and non-extractable; a key's public half
+is in its descriptor (`publicKey.jwk`, `publicKey.spki`), which is why there
+is no exportKey at all. Only ECDSA P-256 with SHA-256 is offered: it is what
+`SecureChip` holds and what TPMs and HSMs sign.
+
+## Device API
+
+Unchanged from the Python server (same routes, JSON and SQLite schema),
+except that a device is its client certificate: `POST /api/register`,
+`GET /api/device/info`, `POST /api/telemetry`, `POST /api/device/status`,
+`GET /api/device/{id}/config`. A `device_id` in a body or path that differs
+from the certificate's is refused. The admin reads
+(`/api/admin/devices`, `/api/admin/telemetry/{id}`), open before, need the
+`admin` role.
+
+The device agent:
+
+```sh
+EQUUS_CLIENT_CERT=sensor-7.crt EQUUS_CLIENT_KEY=sensor-7.key EQUUS_CA=ca.crt \
+  python -m equus_express.client https://equus.example:8443 sensor-7
+```
+
+## Run it
+
+```sh
+docker compose up -d      # equus-express on :443 and an internal zenohd; see docker-compose.yml
+```
+
+`./config` holds the server certificate (`tls.crt`, `tls.key`), the device
+CA (`device-ca.crt`), `policy.toml` and `pkcs11.pin`; `.env` holds the
+`EQUUS_PUBLIC_URL` and `EQUUS_OIDC_*` settings and `EQUUS_PKCS11_MODULE`.
+For a TPM, pass `/dev/tpmrm0` through (commented in the compose file); the
+image carries tpm2-pkcs11 and SoftHSM. The server terminates TLS itself: put
+nothing in front of it that terminates TLS (that would hide the devices'
+certificates). Behind Traefik, use a TCP router with TLS passthrough
+(`HostSNI(...)`, `tls.passthrough=true`).
+
+## Build and test
+
+```sh
+cargo test                # unit and router tests (in-memory chip and database)
+tests/e2e/run.sh          # one live port: SoftHSM, zenohd, a rosbridge stand-in, a test OIDC provider
+```
+
+`cargo test` also runs against a real token when
+`EQUUS_TEST_PKCS11_MODULE`, `EQUUS_TEST_PKCS11_TOKEN` and
+`EQUUS_TEST_PKCS11_PIN` name one (CI does, with SoftHSM). The end-to-end run
+needs openssl, SoftHSM, Python with `websockets` and `cryptography`, and
+`zenohd` (`ZENOHD=...`). It signs in through the test provider, uses the
+device certificate and bearer tokens, drives the key API (and checks the CSR
+with openssl), and checks that the Zenoh and ROS policies let through what
+they grant and nothing else.
