@@ -50,6 +50,16 @@ pub async fn status(State(app): State<AppState>, p: Principal) -> Result<Json<Va
             "rosbridge": app.cfg.rosbridge.as_ref().map(|u| u.to_string()).unwrap_or_else(|| "not configured".into()),
             "ros websockets": Stats::get(&s.ros_open),
             "key token": app.keys.token,
+            "sensor export (OTLP)": match &app.otlp {
+                Some(x) => format!(
+                    "{}: {} sent, {} dropped, {} failed",
+                    x.url,
+                    x.stats.sent.load(std::sync::atomic::Ordering::Relaxed),
+                    x.stats.dropped.load(std::sync::atomic::Ordering::Relaxed),
+                    x.stats.failed.load(std::sync::atomic::Ordering::Relaxed)
+                ),
+                None => "off".into(),
+            },
             "device certificates": if app.cfg.client_ca.is_some() { "accepted (mTLS)" } else { "not asked for" },
             "sign-in": app.oidc.as_ref().map(|o| o.discovery.issuer.clone()).unwrap_or_else(|| "off".into()),
             "policy": format!("{grants} grants, {denies} denies"),

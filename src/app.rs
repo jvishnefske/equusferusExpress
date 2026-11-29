@@ -27,6 +27,8 @@ pub struct App {
     pub stats: Stats,
     /// The device CA and, if configured, the trusted proxy (tls.rs).
     pub trust: crate::tls::Trust,
+    /// Where SenML readings are exported (otlp.rs), if configured.
+    pub otlp: Option<crate::otlp::Exporter>,
 }
 
 pub type AppState = Arc<App>;
