@@ -9,6 +9,7 @@ import json
 import os
 import ssl
 import sys
+import time
 from urllib.parse import quote, urlparse
 
 import websockets
@@ -54,11 +55,11 @@ def ctx(cert=None):
     return c
 
 
-def call(method, path, c=None, body=None, headers=None, host="localhost", port=PORT):
+def call(method, path, c=None, body=None, headers=None, host="localhost", port=PORT, body_raw=None):
     conn = (http.client.HTTPConnection(host, port, timeout=10) if port == IDP
             else http.client.HTTPSConnection(host, port, context=c or ctx(), timeout=10))
     h = dict(headers or {})
-    data = None
+    data = body_raw
     if body is not None:
         data = json.dumps(body)
         h["content-type"] = "application/json"
@@ -315,6 +316,52 @@ async def through_traefik(admin):
         check("with the device's policy", m.get("error") == "forbidden", m)
 
 
+def sensors(admin):
+    print("self-describing sensor readings (SenML) out over OTLP")
+    pack = [
+        {"bn": "urn:dev:sensor-8:", "n": "temperature", "u": "Cel", "v": 21.5},  # bn claims another device
+        {"n": "humidity", "u": "%RH", "v": 41.2},
+        {"n": "co2", "u": "ppm", "v": 612},
+        {"n": "pressure", "u": "Pa", "v": 101325},
+    ]
+    s, _, j = call("POST", "/api/senml", ctx("sensor-7"), headers={"content-type": "application/senml+json"},
+                   body_raw=json.dumps(pack))
+    check("a device posts a SenML pack", s == 200 and isinstance(j, dict) and j.get("accepted") == 4, j)
+    s, _, j = call("POST", "/api/senml", ctx("sensor-7"), headers={"content-type": "application/senml+json"},
+                   body_raw='[{"n":"x","v":1,"must_":1}]')
+    check("a pack it cannot understand is refused", s == 400, s)
+    s, _, j = call("GET", "/api/admin/sensors", headers={"authorization": f"Bearer {admin}"})
+    q = {r["quantity"]: (r["value"], r["unit"], r["device_id"]) for r in j.get("sensors", [])} if isinstance(j, dict) else {}
+    check("the admin sees the latest of each", q.get("co2") == (612, "ppm", "sensor-7") and q.get("humidity") == (41.2, "%RH", "sensor-7"), q)
+    path = os.environ.get("E2E_OTLP_FILE")
+    if not path:
+        return
+    seen = {}
+    for _ in range(60):
+        try:
+            with open(path) as f:
+                for line in f:
+                    for rm in json.loads(line).get("resourceMetrics", []):
+                        for sm in rm.get("scopeMetrics", []):
+                            for m in sm.get("metrics", []):
+                                for dp in m.get("gauge", {}).get("dataPoints", []):
+                                    attrs = {a["key"]: a["value"].get("stringValue") for a in dp.get("attributes", [])}
+                                    seen[m["name"]] = (dp.get("asDouble"), m.get("unit"), attrs.get("device.id"))
+        except FileNotFoundError:
+            pass
+        if len(seen) >= 4:
+            break
+        time.sleep(0.25)
+    want = {
+        "equus.sensor.temperature": (21.5, "Cel", "sensor-7"),
+        "equus.sensor.humidity": (41.2, "%", "sensor-7"),
+        "equus.sensor.co2": (612, "ppm", "sensor-7"),
+        "equus.sensor.pressure": (101325, "Pa", "sensor-7"),
+    }
+    check("the collector accepts all four with their units", all(seen.get(k) == v for k, v in want.items()), seen)
+    check("device.id is the certificate's, not the pack's base name", seen.get("equus.sensor.temperature", (0, 0, 0))[2] == "sensor-7", seen)
+
+
 def audit(admin):
     s, _, j = call("GET", "/api/admin/audit?limit=500", headers={"authorization": f"Bearer {admin}"})
     denies = [e for e in j.get("entries", []) if not e["allowed"]]
@@ -328,6 +375,7 @@ async def main():
     await zenoh(admin, reader, cookie)
     await ros(admin, reader)
     await through_traefik(admin)
+    sensors(admin)
     audit(admin)
     print(f"\n{'FAILED: ' + ', '.join(failures) if failures else 'all checks passed'}")
     sys.exit(1 if failures else 0)

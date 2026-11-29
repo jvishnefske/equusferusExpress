@@ -45,9 +45,11 @@ Equus Express gives devices and people one secure front door. Take control of yo
   over keys in a PKCS#11 token (a TPM through tpm2-pkcs11, or an HSM),
   through middleware's `SecureChip` trait: generateKey, sign, verify,
   digest, and certificate signing requests. There is no exportKey.
-
-The Python package in `src/equus_express` is the device agent (`client.py`):
-it now authenticates with its client certificate.
+* **Sensors describe themselves.** A device posts SenML (RFC 8428):
+  temperature, humidity, CO₂, pressure or anything else, each value with its
+  name, unit and time. equus-express exports them as OpenTelemetry metrics
+  over OTLP to Grafana (through Alloy, a collector, or Grafana Cloud), with
+  the device named by its certificate, and shows the latest on `/admin`.
 
 ## Settings
 
@@ -74,6 +76,8 @@ deployment.
 | `EQUUS_SESSION_HOURS` | `8` | how long a browser login lasts |
 | `EQUUS_ZENOH_CONNECT` | off | zenohd endpoint(s), e.g. `tcp/127.0.0.1:7447`; connected in the background, retried |
 | `EQUUS_ROSBRIDGE_URL` | off | rosbridge_server's WebSocket, `ws://...` |
+| `EQUUS_OTLP_ENDPOINT` | off | where SenML readings go as OTLP/HTTP metrics, e.g. `http://alloy:4318` (`/v1/metrics` is added) |
+| `EQUUS_OTLP_HEADERS` | — | headers for it, `key=value,key=value` with URL-encoded values (as `OTEL_EXPORTER_OTLP_HEADERS`), e.g. `Authorization=Basic%20...` |
 | `EQUUS_DB` | `/var/lib/equus-express/equus.db` | the device registry (SQLite) |
 
 Register the client with your issuer with redirect URI
@@ -189,7 +193,7 @@ is no exportKey at all. Only ECDSA P-256 with SHA-256 is offered: it is what
 
 ## Device API
 
-Unchanged from the Python server (same routes, JSON and SQLite schema),
+The routes, JSON and SQLite schema of the original (Python) server, kept,
 except that a device is its client certificate: `POST /api/register`,
 `GET /api/device/info`, `POST /api/telemetry`, `POST /api/device/status`,
 `GET /api/device/{id}/config`. A `device_id` in a body or path that differs
@@ -197,12 +201,52 @@ from the certificate's is refused. The admin reads
 (`/api/admin/devices`, `/api/admin/telemetry/{id}`), open before, need the
 `admin` role.
 
-The device agent:
+## Sensors: SenML to Grafana
+
+A device posts its readings to `POST /api/senml` as a SenML pack
+([RFC 8428](https://www.rfc-editor.org/rfc/rfc8428)), JSON
+(`application/senml+json`) or CBOR (`application/senml+cbor`). Each record
+says what it measures, in what unit and when, so the server needs no
+per-sensor setup:
 
 ```sh
-EQUUS_CLIENT_CERT=sensor-7.crt EQUUS_CLIENT_KEY=sensor-7.key EQUUS_CA=ca.crt \
-  python -m equus_express.client https://equus.example:8443 sensor-7
+curl --cert sensor-7.crt --key sensor-7.key --cacert ca.crt \
+  -H 'content-type: application/senml+json' https://equus.example:8443/api/senml -d '[
+  {"bn":"urn:dev:sensor-7:","n":"temperature","u":"Cel","v":21.5},
+  {"n":"humidity","u":"%RH","v":41.2},
+  {"n":"co2","u":"ppm","v":612},
+  {"n":"pressure","u":"Pa","v":101325}]'
+# {"accepted":4,"skipped":0,"exported":4,"dropped":0}
 ```
+
+| measure | name | SenML unit |
+|---|---|---|
+| temperature | `temperature` | `Cel` (or `K`) |
+| relative humidity | `humidity` | `%RH` |
+| CO₂ | `co2` | `ppm` |
+| pressure | `pressure` | `Pa` (or `hPa`) |
+
+Any other name and unit is taken too; those four are what the Grafana
+dashboard shows. The pack is resolved as RFC 8428 §4.6 says (base name,
+time, value and unit; a time under 2^28 s is relative to now); a field it
+does not know whose name ends in `_`, or a `bver` above 10, refuses the
+pack, and so does anything malformed. At most 1000 records per pack. The
+caller must be a device with the `device` role; it speaks only for itself.
+
+Numbers go out over OTLP (`EQUUS_OTLP_ENDPOINT`) as gauges, sums as
+cumulative sums, named `equus.sensor.<name>` with the SenML unit (`%RH` as
+`%`) and the attributes `device.id` (the certificate's name, whatever the
+pack's base name says), `sensor.name` (the full SenML name) and
+`senml.unit`. They are batched (up to 1000, or every second) and retried;
+the status page counts what was sent, dropped and failed. The latest value
+of each sensor is on the admin page (Sensors) and at `/api/admin/sensors`.
+
+`deploy/grafana/equus-sensors.json` is a dashboard for them (import it, pick
+the Prometheus or Mimir data source the collector writes to): the latest
+values, and temperature, humidity, CO₂ (1000 and 1500 ppm marked) and
+pressure over time, per device. Its queries match the metric names whether
+the OTLP-to-Prometheus translation adds unit suffixes
+(`equus_sensor_co2_ppm`) or keeps UTF-8 names (`equus.sensor.co2`).
 
 ## Run it
 
@@ -310,7 +354,7 @@ tests/e2e/run.sh          # one live port: SoftHSM, zenohd, a rosbridge stand-in
 nix build                 # the server (the build runs the tests)
 nix build .#image         # the OCI image (docker-archive): docker load -i result
 nix eval --raw .#lib.datever   # the tag it is published with
-nix develop               # cargo, clippy, SoftHSM, openssl, Traefik, Python for tests/e2e
+nix develop               # cargo, clippy, SoftHSM, openssl, Traefik, otelcol, Python for tests/e2e
 ```
 
 `nix/package.nix` pins the middleware git dependency by the hash of its
@@ -323,7 +367,9 @@ source; update `outputHashes` when `Cargo.lock` moves to another revision
 needs openssl, SoftHSM, Python with `websockets` and `cryptography`, and
 `zenohd` (`ZENOHD=...`); with `traefik` (`TRAEFIK=...`) it also runs the
 devices through Traefik forwarding their certificates, and checks that a
-forged header gets nowhere. It signs in through the test provider, uses the
+forged header gets nowhere; with `otelcol-contrib` (`OTELCOL=...`) a real
+OpenTelemetry Collector receives the SenML readings and the run checks
+what it got. It signs in through the test provider, uses the
 device certificate and bearer tokens, drives the key API (and checks the CSR
 with openssl), and checks that the Zenoh and ROS policies let through what
 they grant and nothing else.

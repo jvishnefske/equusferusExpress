@@ -27,6 +27,9 @@ jobs:
         # traefik, for the passTLSClientCert checks.
         curl -fsSL https://github.com/traefik/traefik/releases/download/v3.7.13/traefik_v3.7.13_linux_amd64.tar.gz \
           | sudo tar -xz -C /usr/local/bin traefik
+        # otelcol-contrib, a real OTLP receiver for the SenML export checks.
+        curl -fsSL https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.151.0/otelcol-contrib_0.151.0_linux_amd64.tar.gz \
+          | sudo tar -xz -C /usr/local/bin otelcol-contrib
     - name: Clippy
       run: cargo clippy --locked --all-targets -- -D warnings
     - name: Unit tests (with a SoftHSM token)
@@ -37,7 +40,7 @@ jobs:
         softhsm2-util --init-token --free --label ci --so-pin 5678 --pin 1234
         EQUUS_TEST_PKCS11_MODULE=/usr/lib/softhsm/libsofthsm2.so EQUUS_TEST_PKCS11_TOKEN=ci EQUUS_TEST_PKCS11_PIN=1234 \
           cargo test --locked
-    - name: End to end (one port, SoftHSM, zenohd, Traefik, rosbridge stand-in, test OIDC provider)
+    - name: End to end (one port, SoftHSM, zenohd, Traefik, OpenTelemetry Collector, rosbridge stand-in, test OIDC provider)
       run: tests/e2e/run.sh
 
   nix:
@@ -48,49 +51,3 @@ jobs:
     - uses: cachix/install-nix-action@v31
     - name: nix flake check (builds the package, its tests, and the image)
       run: nix flake check -L
-
-  client:
-    name: Device client (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.10", "3.11", "3.12"]
-    steps:
-    - uses: actions/checkout@v4
-    - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v5
-      with:
-        python-version: ${{ matrix.python-version }}
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        python -m pip install flake8 pytest
-        python -m pip install --editable .
-    - name: Lint with flake8
-      run: |
-        # stop the build if there are Python syntax errors or undefined names
-        flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
-        # exit-zero treats all errors as warnings. The GitHub editor is 127 chars wide
-        flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
-    - name: Test with pytest
-      run: pytest tests/client_test.py
-
-  sonarqube:
-    name: SonarQube
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0  # Shallow clones should be disabled for a better relevancy of analysis
-      - name: test coverage
-        run: |
-          python3 -m pip install -e .
-          python3 -m pip install pytest coverage pytest-cov
-          coverage run -m pytest tests/client_test.py
-          coverage report
-          coverage xml
-      - name: SonarQube Scan
-        uses: SonarSource/sonarqube-scan-action@v6
-        env:
-          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}

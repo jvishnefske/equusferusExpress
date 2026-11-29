@@ -18,8 +18,11 @@ mod devices;
 mod identity;
 mod keys;
 mod oidc;
+mod otlp;
 mod policy;
 mod ros_ws;
+mod senml;
+mod sensors;
 mod subtle;
 mod tls;
 mod ws;
@@ -42,6 +45,7 @@ fn router(app: AppState) -> Router {
         .route("/api/telemetry", post(devices::telemetry))
         .route("/api/device/status", post(devices::status))
         .route("/api/device/{id}/config", get(devices::config))
+        .route("/api/senml", post(sensors::ingest).layer(DefaultBodyLimit::max(senml::MAX_BODY)))
         // admin
         .route("/admin", get(admin::page))
         .route("/static/{name}", get(admin::asset))
@@ -49,6 +53,7 @@ fn router(app: AppState) -> Router {
         .route("/api/admin/telemetry/{id}", get(devices::admin_telemetry))
         .route("/api/admin/status", get(admin::status))
         .route("/api/admin/audit", get(admin::audit))
+        .route("/api/admin/sensors", get(sensors::admin_latest))
         // keys
         .route("/api/subtle/keys", get(subtle::list))
         .route("/api/subtle/generateKey", post(subtle::generate_key))
@@ -129,6 +134,13 @@ async fn start() -> Result<(), String> {
         (Some(o), Some(public)) => Some(oidc::Oidc::discover(o.clone(), public).await?),
         _ => None,
     };
+    let otlp = match &cfg.otlp {
+        Some(o) => {
+            tracing::info!(url = %o.url, "exporting SenML readings over OTLP");
+            Some(otlp::Exporter::start(o.clone())?)
+        }
+        None => None,
+    };
     let listener = tokio::net::TcpListener::bind(cfg.listen).await.map_err(|e| format!("{}: {e}", cfg.listen))?;
     tracing::info!(
         listen = %cfg.listen,
@@ -148,6 +160,7 @@ async fn start() -> Result<(), String> {
         zenoh: OnceLock::new(),
         stats: Stats::default(),
         trust,
+        otlp,
     });
     connect_zenoh(app.clone());
     tls::serve(listener, tls, router(app.clone()), app).await;
@@ -191,9 +204,17 @@ mod tests {
         who = ["device:keybot"]
         roles = ["keys-admin"]
         key_sign = ["slot-1"]
+
+        [[grant]]
+        who = ["device:ops"]
+        roles = ["admin"]
     "#;
 
     fn app() -> AppState {
+        app_with(None)
+    }
+
+    fn app_with(otlp: Option<otlp::Exporter>) -> AppState {
         let cfg = config::Config {
             listen: "127.0.0.1:0".parse().unwrap(),
             public_url: None,
@@ -208,6 +229,7 @@ mod tests {
             zenoh_connect: vec![],
             rosbridge: None,
             pkcs11: config::Pkcs11Config { module: "/dev/null".into(), token: None, pin: String::new() },
+            otlp: None,
         };
         Arc::new(App {
             cfg,
@@ -219,6 +241,7 @@ mod tests {
             zenoh: OnceLock::new(),
             stats: Stats::default(),
             trust: tls::testpki::trust(&DEVICES, Some((&PROXIES, &["traefik"]))),
+            otlp,
         })
     }
 
@@ -375,6 +398,103 @@ mod tests {
         assert_eq!(proxied(&a, true, "GET", "/api/device/info", &two, None).await.0, StatusCode::BAD_REQUEST);
         // Through the proxy without a device certificate: anonymous, as a browser is before signing in.
         assert_eq!(proxied(&a, true, "GET", "/api/device/info", &[], None).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    async fn senml(app: &AppState, who: Option<Device>, ct: &str, body: Vec<u8>) -> (StatusCode, Value) {
+        let mut req = Request::builder().method("POST").uri("/api/senml").header("content-type", ct).body(Body::from(body)).unwrap();
+        req.extensions_mut().insert(ConnInfo { peer: "10.0.0.9:5000".parse().unwrap(), device: who, proxy: None });
+        let r = router(app.clone()).oneshot(req).await.unwrap();
+        let status = r.status();
+        let bytes = r.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    const PACK: &str = r#"[{"bn":"urn:dev:sensor-7:","n":"temperature","u":"Cel","v":21.5},
+        {"n":"humidity","u":"%RH","v":41.2},{"n":"co2","u":"ppm","v":612},{"n":"pressure","u":"Pa","v":101325},
+        {"n":"door","vb":true}]"#;
+
+    #[tokio::test]
+    async fn a_device_pushes_self_describing_readings_out_over_otlp() {
+        // A collector that keeps what it is sent.
+        let got = Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+        let g = got.clone();
+        let collector = Router::new().route(
+            "/v1/metrics",
+            post(move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                let g = g.clone();
+                async move {
+                    let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                    g.lock().unwrap().push((auth, serde_json::from_slice(&body).unwrap()));
+                    "{}"
+                }
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(l, collector).await.unwrap() });
+        let x = otlp::Exporter::start(otlp::OtlpConfig {
+            url: otlp::metrics_url(&format!("http://127.0.0.1:{port}")).unwrap(),
+            headers: otlp::parse_headers("Authorization=Bearer%20t0ken").unwrap(),
+        })
+        .unwrap();
+        let a = app_with(Some(x));
+
+        let (st, r) = senml(&a, dev("sensor-7"), "application/senml+json", PACK.into()).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!((r["accepted"].as_u64(), r["skipped"].as_u64(), r["exported"].as_u64()), (Some(4), Some(1), Some(4)));
+
+        let mut waited = 0;
+        while got.lock().unwrap().is_empty() && waited < 50 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            waited += 1;
+        }
+        let got = got.lock().unwrap();
+        let (auth, body) = got.first().expect("the collector got a batch");
+        assert_eq!(auth, "Bearer t0ken");
+        let metrics = body["resourceMetrics"][0]["scopeMetrics"][0]["metrics"].as_array().unwrap();
+        let names: Vec<&str> = metrics.iter().map(|m| m["name"].as_str().unwrap()).collect();
+        for n in ["equus.sensor.temperature", "equus.sensor.humidity", "equus.sensor.co2", "equus.sensor.pressure"] {
+            assert!(names.contains(&n), "{n} in {names:?}");
+        }
+        let co2 = metrics.iter().find(|m| m["name"] == "equus.sensor.co2").unwrap();
+        assert_eq!(co2["gauge"]["dataPoints"][0]["asDouble"], 612.0);
+        let attrs = co2["gauge"]["dataPoints"][0]["attributes"].as_array().unwrap();
+        assert!(attrs.iter().any(|a| a["key"] == "device.id" && a["value"]["stringValue"] == "sensor-7"), "the certificate's name");
+    }
+
+    #[tokio::test]
+    async fn senml_is_for_devices_and_must_be_readable() {
+        let a = app();
+        assert_eq!(senml(&a, None, "application/senml+json", PACK.into()).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(senml(&a, dev("camera-1"), "application/senml+json", PACK.into()).await.0, StatusCode::FORBIDDEN, "no device role");
+        assert_eq!(senml(&a, dev("sensor-7"), "text/plain", PACK.into()).await.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let huge = vec![b' '; senml::MAX_BODY + 1];
+        assert_eq!(senml(&a, dev("sensor-7"), "application/senml+json", huge).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+        let (st, e) = senml(&a, dev("sensor-7"), "application/senml+json", br#"[{"n":"a","v":1,"x_":0}]"#.to_vec()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(e["message"].as_str().unwrap().contains("must-understand"), "{e}");
+
+        // CBOR, and the latest value kept per sensor; an older reading does not replace a newer one.
+        use ciborium::value::Value as C;
+        let pack = |v: f64, t: f64| {
+            let p = C::Array(vec![C::Map(vec![
+                (C::Integer((-2).into()), C::Text("urn:dev:sensor-7:".into())),
+                (C::Integer(0.into()), C::Text("co2".into())),
+                (C::Integer(1.into()), C::Text("ppm".into())),
+                (C::Integer(2.into()), C::Float(v)),
+                (C::Integer(6.into()), C::Float(t)),
+            ])]);
+            let mut b = Vec::new();
+            ciborium::ser::into_writer(&p, &mut b).unwrap();
+            b
+        };
+        assert_eq!(senml(&a, dev("sensor-7"), "application/senml+cbor", pack(700.0, 1.7e9 + 60.0)).await.0, StatusCode::OK);
+        assert_eq!(senml(&a, dev("sensor-7"), "application/senml+cbor", pack(650.0, 1.7e9)).await.0, StatusCode::OK);
+        assert_eq!(call(&a, dev("sensor-7"), "GET", "/api/admin/sensors", None).await.0, StatusCode::FORBIDDEN);
+        let (st, l) = call(&a, dev("ops"), "GET", "/api/admin/sensors", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let co2 = l["sensors"].as_array().unwrap().iter().find(|s| s["quantity"] == "co2").unwrap().clone();
+        assert_eq!((co2["value"].as_f64(), co2["unit"].as_str(), co2["device_id"].as_str()), (Some(700.0), Some("ppm"), Some("sensor-7")));
     }
 
     #[tokio::test]
