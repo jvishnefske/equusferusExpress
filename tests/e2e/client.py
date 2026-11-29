@@ -51,7 +51,19 @@ def call(method, path, c=None, body=None, headers=None, host="localhost", port=P
         j = json.loads(raw)
     except ValueError:
         j = raw.decode(errors="replace")
-    return r.status, dict(r.getheaders()), j
+    hdrs = {}
+    for k, v in r.getheaders():  # repeated headers (Set-Cookie) kept, one per line
+        k = k.lower()
+        hdrs[k] = f"{hdrs[k]}\n{v}" if k in hdrs else v
+    return r.status, hdrs, j
+
+
+def set_cookie(h, name):
+    """The cookie `name` as a request would send it, and its attributes."""
+    for line in h.get("set-cookie", "").split("\n"):
+        if line.startswith(name + "="):
+            return line.split(";")[0], line
+    return "", ""
 
 
 def bearer(user):
@@ -85,15 +97,28 @@ def device_api():
 
 def browser_login():
     print("OIDC browser login on the same port")
-    s, h, _ = call("GET", "/auth/login?next=/admin")
-    loc = h.get("location", "")
+    def start(nxt="/admin"):
+        s, h, _ = call("GET", f"/auth/login?next={nxt}")
+        loc = h.get("location", "")
+        login, _ = set_cookie(h, "equus_login")
+        u = urlparse(loc)
+        _, h2, _ = call("GET", f"{u.path}?{u.query}", host="127.0.0.1", port=IDP)
+        back = urlparse(h2.get("location", ""))
+        return s, loc, login, f"{back.path}?{back.query}"
+
+    s, loc, login, callback = start()
     check("login redirects to the provider with PKCE", s in (302, 303, 307) and "code_challenge=" in loc, loc)
-    u = urlparse(loc)
-    s, h, _ = call("GET", f"{u.path}?{u.query}", host="127.0.0.1", port=IDP)
-    back = urlparse(h.get("location", ""))
-    s, h, _ = call("GET", f"{back.path}?{back.query}")
-    cookie = h.get("set-cookie", "").split(";")[0]
-    check("the callback sets an HttpOnly session cookie", s in (302, 303, 307) and "HttpOnly" in h.get("set-cookie", ""), h)
+    check("and sets an HttpOnly login cookie", login.startswith("equus_login="), login)
+    # A forged callback: someone else's code, in a browser that did not start it.
+    _, _, _, stolen = start()
+    s, _, _ = call("GET", stolen)
+    check("a callback without the login cookie is refused (login CSRF)", s == 403, s)
+    s, h, _ = call("GET", callback, headers={"cookie": login})
+    cookie, attrs = set_cookie(h, "equus_session")
+    check("the callback sets an HttpOnly session cookie", s in (302, 303, 307) and cookie and "HttpOnly" in attrs, h)
+    s, loc, login, cb = start("/%09/evil.example")
+    s, h, _ = call("GET", cb, headers={"cookie": login})
+    check("a next with a tab trick stays on this server", h.get("location") == "/admin", h.get("location"))
     s, _, page = call("GET", "/admin", headers={"cookie": cookie})
     check("the admin page opens with it", s == 200 and "Equus Express" in str(page), s)
     s, _, j = call("GET", "/api/admin/status", headers={"cookie": cookie})
@@ -182,6 +207,12 @@ async def zenoh(admin, reader, cookie):
         await a.send(json.dumps({"op": "put", "id": 2, "key": "@/router/x", "value": "x"}))
         m = await recv_json(a)
         check("the deny on @/** wins over the admin's grant", m.get("error") == "forbidden", m)
+        await a.send(json.dumps({"op": "subscribe", "id": 3, "key": "**"}))
+        m = await recv_json(a)
+        check("a wildcard that reaches a denied key is refused", m.get("error") == "forbidden", m)
+        await d.send(json.dumps({"op": "delete", "id": 10, "key": "devices/sensor-7/*"}))
+        m = await recv_json(d)
+        check("a wildcard delete is refused", m.get("error") == "bad_request", m)
         await r.send(json.dumps({"op": "subscribe", "id": 1, "key": "public/**"}))
         check("a reader subscribes to public/**", (await recv_json(r)).get("op") == "ok")
     try:

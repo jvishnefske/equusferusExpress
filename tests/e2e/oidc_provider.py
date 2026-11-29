@@ -21,8 +21,8 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
 USERS = {
-    "admin": {"sub": "u-admin", "email": "admin@example.org", "groups": ["equus-admins"]},
-    "reader": {"sub": "u-reader", "email": "reader@example.org", "groups": []},
+    "admin": {"sub": "u-admin", "email": "admin@example.org", "email_verified": True, "groups": ["equus-admins"]},
+    "reader": {"sub": "u-reader", "email": "reader@example.org", "email_verified": True, "groups": []},
 }
 KEY = ec.generate_private_key(ec.SECP256R1())
 KID = "e2e-1"

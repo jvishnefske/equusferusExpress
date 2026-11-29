@@ -1,9 +1,9 @@
 //! The admin interface (a page and its JSON), the sign-in routes, health,
 //! and the headers every answer carries.
 
-use crate::app::{session_cookie, ApiError, AppState, Stats};
+use crate::app::{cookie, session_cookie, ApiError, AppState, Stats};
 use crate::identity::Principal;
-use crate::oidc::SESSION_COOKIE;
+use crate::oidc::{LOGIN_COOKIE, SESSION_COOKIE};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -77,8 +77,11 @@ pub struct Next {
 
 pub async fn login(State(app): State<AppState>, Query(q): Query<Next>) -> Result<Response, ApiError> {
     let oidc = app.oidc.as_ref().ok_or_else(|| ApiError::NotFound("sign-in is not configured".into()))?;
-    let url = oidc.login_url(q.next.as_deref().unwrap_or("/admin")).map_err(ApiError::Unavailable)?;
-    Ok(Redirect::to(&url).into_response())
+    let (url, binding) = oidc.login_url(q.next.as_deref().unwrap_or("/admin")).map_err(ApiError::Unavailable)?;
+    let mut r = Redirect::to(&url).into_response();
+    let c = format!("{LOGIN_COOKIE}={binding}; Path=/auth; Max-Age=600; HttpOnly; Secure; SameSite=Lax");
+    r.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&c).unwrap());
+    Ok(r)
 }
 
 #[derive(Deserialize)]
@@ -89,7 +92,8 @@ pub struct Callback {
     error_description: Option<String>,
 }
 
-pub async fn callback(State(app): State<AppState>, Query(q): Query<Callback>) -> Result<Response, ApiError> {
+pub async fn callback(State(app): State<AppState>, Query(q): Query<Callback>, req: Request) -> Result<Response, ApiError> {
+    let binding = cookie(&req.into_parts().0, LOGIN_COOKIE);
     let oidc = app.oidc.as_ref().ok_or_else(|| ApiError::NotFound("sign-in is not configured".into()))?;
     if let Some(e) = q.error {
         return Err(ApiError::Forbidden(format!("sign-in refused: {e} {}", q.error_description.unwrap_or_default())));
@@ -97,7 +101,7 @@ pub async fn callback(State(app): State<AppState>, Query(q): Query<Callback>) ->
     let (Some(code), Some(state)) = (q.code, q.state) else {
         return Err(ApiError::BadRequest("missing code or state".into()));
     };
-    let (id, next, life) = oidc.callback(&code, &state).await.map_err(|e| {
+    let (id, next, life) = oidc.callback(&code, &state, binding.as_deref()).await.map_err(|e| {
         tracing::info!("sign-in failed: {e}");
         ApiError::Forbidden(format!("sign-in failed: {e}"))
     })?;
@@ -106,7 +110,11 @@ pub async fn callback(State(app): State<AppState>, Query(q): Query<Callback>) ->
         life.as_secs()
     );
     let mut r = Redirect::to(&next).into_response();
-    r.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
+    r.headers_mut().append(header::SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
+    r.headers_mut().append(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&format!("{LOGIN_COOKIE}=; Path=/auth; Max-Age=0; HttpOnly; Secure; SameSite=Lax")).unwrap(),
+    );
     Ok(r)
 }
 

@@ -190,7 +190,8 @@ async fn handle(
         }
         Req::Delete { id, key: k } => {
             let ke = match key(&k) {
-                Ok(ke) => ke,
+                Ok(ke) if !ke.as_str().contains('*') => ke,
+                Ok(_) => return Some(err(id, "bad_request", "delete needs a key without wildcards")),
                 Err(e) => return Some(err(id, "bad_request", e)),
             };
             if let Err(e) = app.check(p, Action::ZenohPut, ke.as_str()) {
@@ -215,10 +216,17 @@ async fn handle(
             if let Err(e) = app.check(p, Action::ZenohSub, ke.as_str()) {
                 return Some(denied(Some(id), e));
             }
-            let (tx, app2) = (out.clone(), app.clone());
+            let (tx, app2, p2) = (out.clone(), app.clone(), p.clone());
             let sub = session
                 .declare_subscriber(&ke)
                 .callback(move |sample| {
+                    // The subscription was allowed; each sample's own key is
+                    // checked too, so no policy change or overlap leaks one.
+                    let k = sample.key_expr().as_str();
+                    if !app2.policy.allows(&p2, Action::ZenohSub, k) {
+                        app2.audit.record(&p2, Action::ZenohSub, k, false);
+                        return;
+                    }
                     let (value, encoding) = value_json(&sample.payload().to_bytes());
                     let kind = if sample.kind() == SampleKind::Delete { "delete" } else { "put" };
                     let m = json!({"op": "sample", "id": id, "key": sample.key_expr().as_str(),

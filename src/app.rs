@@ -115,13 +115,17 @@ impl App {
     }
 }
 
-pub fn session_cookie(parts: &Parts) -> Option<String> {
+pub fn cookie(parts: &Parts, name: &str) -> Option<String> {
     parts.headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).find_map(|c| {
         c.split(';').find_map(|kv| {
             let (k, v) = kv.trim().split_once('=')?;
-            (k == SESSION_COOKIE && !v.is_empty()).then(|| v.to_string())
+            (k == name && !v.is_empty()).then(|| v.to_string())
         })
     })
+}
+
+pub fn session_cookie(parts: &Parts) -> Option<String> {
+    cookie(parts, SESSION_COOKIE)
 }
 
 fn is_ws_upgrade(parts: &Parts) -> bool {

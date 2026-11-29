@@ -39,6 +39,8 @@ const JWKS_MIN_REFRESH: Duration = Duration::from_secs(60);
 const LOGIN_TTL: Duration = Duration::from_secs(600);
 const MAX_PENDING: usize = 10_000;
 pub const SESSION_COOKIE: &str = "equus_session";
+/// Ties a login's callback to the browser that started it (login CSRF).
+pub const LOGIN_COOKIE: &str = "equus_login";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Discovery {
@@ -53,6 +55,8 @@ pub struct Discovery {
 }
 
 struct Pending {
+    /// SHA-256 of the login cookie's value.
+    binding: [u8; 32],
     verifier: String,
     nonce: String,
     next: String,
@@ -111,7 +115,9 @@ pub fn user_from_claims(claims: &Value, groups_claim: &str, via: &'static str) -
         Some(Value::String(g)) => g.split_whitespace().map(str::to_string).collect(),
         _ => Vec::new(),
     };
-    let email = s("email").filter(|_| claims.get("email_verified").and_then(Value::as_bool) != Some(false));
+    // Policy may authorize by email, so only an address the issuer says it
+    // verified is kept.
+    let email = s("email").filter(|_| claims.get("email_verified").and_then(Value::as_bool) == Some(true));
     Ok(User { sub, email, name: s("name").or_else(|| s("preferred_username")), groups, via })
 }
 
@@ -217,9 +223,10 @@ impl Oidc {
         user_from_claims(&claims, &self.cfg.groups_claim, "bearer")
     }
 
-    /// Where to send a browser to sign in; `next` is where it comes back to.
-    pub fn login_url(&self, next: &str) -> Result<String, String> {
-        let (state, nonce, verifier) = (random_token(), random_token(), random_token());
+    /// Where to send a browser to sign in, and the value of the login
+    /// cookie to set on it; `next` is where it comes back to.
+    pub fn login_url(&self, next: &str) -> Result<(String, String), String> {
+        let (state, nonce, verifier, binding) = (random_token(), random_token(), random_token(), random_token());
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
         {
             let mut p = self.pending.lock().unwrap();
@@ -227,7 +234,14 @@ impl Oidc {
             if p.len() >= MAX_PENDING {
                 return Err("too many logins in progress".into());
             }
-            p.insert(state.clone(), Pending { verifier, nonce: nonce.clone(), next: safe_next(next), at: Instant::now() });
+            let pending = Pending {
+                binding: Sha256::digest(binding.as_bytes()).into(),
+                verifier,
+                nonce: nonce.clone(),
+                next: safe_next(next),
+                at: Instant::now(),
+            };
+            p.insert(state.clone(), pending);
         }
         let mut u = url::Url::parse(&self.discovery.authorization_endpoint).map_err(|e| e.to_string())?;
         u.query_pairs_mut()
@@ -239,12 +253,15 @@ impl Oidc {
             .append_pair("nonce", &nonce)
             .append_pair("code_challenge", &challenge)
             .append_pair("code_challenge_method", "S256");
-        Ok(u.into())
+        Ok((u.into(), binding))
     }
 
     /// Finishes a login: the code for tokens, the ID token checked (and its
-    /// nonce), a session made. Returns (session id, where to go, lifetime).
-    pub async fn callback(&self, code: &str, state: &str) -> Result<(String, String, Duration), String> {
+    /// nonce), a session made. `binding` is the login cookie this browser
+    /// sent: a callback from a browser that did not start the login (a
+    /// forged one, carrying someone else's code) is refused. Returns
+    /// (session id, where to go, lifetime).
+    pub async fn callback(&self, code: &str, state: &str, binding: Option<&str>) -> Result<(String, String, Duration), String> {
         let p = self
             .pending
             .lock()
@@ -252,6 +269,10 @@ impl Oidc {
             .remove(state)
             .filter(|p| p.at.elapsed() < LOGIN_TTL)
             .ok_or("unknown or expired login (start again)")?;
+        let sent: Option<[u8; 32]> = binding.map(|b| Sha256::digest(b.as_bytes()).into());
+        if sent != Some(p.binding) {
+            return Err("this browser did not start that login".into());
+        }
         let form = [
             ("grant_type", "authorization_code"),
             ("code", code),
@@ -314,9 +335,16 @@ impl Oidc {
     }
 }
 
-/// Only a path on this server: `/admin`, not `//evil` or `https://evil`.
+/// Only a path on this server: `/admin`, not `//evil`, `/\\evil` or
+/// `/\t/evil` (browsers drop tabs and newlines, then see `//evil`). One
+/// leading `/`, then only URL path and query characters.
 pub fn safe_next(next: &str) -> String {
-    let ok = next.starts_with('/') && !next.starts_with("//") && !next.contains('\\') && !next.contains("://");
+    let b = next.as_bytes();
+    let ok = b.len() <= 512
+        && b.first() == Some(&b'/')
+        && !matches!(b.get(1), Some(b'/') | Some(b'\\'))
+        && b.iter().all(|&c| c.is_ascii_alphanumeric() || b"/-._~%?=&+:@!$'()*,;".contains(&c))
+        && !next.contains("://");
     if ok { next.to_string() } else { "/admin".into() }
 }
 
@@ -327,7 +355,7 @@ mod tests {
 
     #[test]
     fn claims_become_a_user_with_groups_from_any_path() {
-        let c = json!({"sub": "u1", "email": "a@x.org", "name": "A", "groups": ["admins", "ops"]});
+        let c = json!({"sub": "u1", "email": "a@x.org", "email_verified": true, "name": "A", "groups": ["admins", "ops"]});
         let u = user_from_claims(&c, "groups", "bearer").unwrap();
         assert_eq!((u.sub.as_str(), u.email.as_deref(), u.groups.len()), ("u1", Some("a@x.org"), 2));
 
@@ -341,15 +369,22 @@ mod tests {
     }
 
     #[test]
-    fn an_unverified_email_is_dropped() {
-        let c = json!({"sub": "u1", "email": "a@x.org", "email_verified": false});
-        assert_eq!(user_from_claims(&c, "groups", "bearer").unwrap().email, None);
+    fn only_a_verified_email_is_kept() {
+        for c in [
+            json!({"sub": "u1", "email": "a@x.org", "email_verified": false}),
+            json!({"sub": "u1", "email": "a@x.org"}),
+            json!({"sub": "u1", "email": "a@x.org", "email_verified": "true"}),
+        ] {
+            assert_eq!(user_from_claims(&c, "groups", "bearer").unwrap().email, None, "{c}");
+        }
     }
 
     #[test]
     fn next_stays_on_this_server() {
         assert_eq!(safe_next("/admin/keys"), "/admin/keys");
-        for bad in ["//evil.example", "https://evil.example", "/\\evil", "evil", "/x?u=https://e"] {
+        assert_eq!(safe_next("/admin?tab=keys"), "/admin?tab=keys");
+        for bad in ["//evil.example", "https://evil.example", "/\\evil", "evil", "/x?u=https://e",
+                    "/\t/evil.example", "/\n/evil.example", "/ /evil", "/\r//evil", "/a\u{0}b", "/é"] {
             assert_eq!(safe_next(bad), "/admin", "{bad}");
         }
     }

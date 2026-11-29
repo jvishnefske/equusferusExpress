@@ -75,7 +75,10 @@ deployment.
 | `EQUUS_DB` | `/var/lib/equus-express/equus.db` | the device registry (SQLite) |
 
 Register the client with your issuer with redirect URI
-`<EQUUS_PUBLIC_URL>/auth/callback`. Bearer tokens must be JWTs signed with an
+`<EQUUS_PUBLIC_URL>/auth/callback`. A login is bound to the browser that
+started it (a short-lived HttpOnly cookie), so a callback replayed into
+another browser is refused, and the page it returns to must be a path on
+this server. Bearer tokens must be JWTs signed with an
 asymmetric algorithm (RS\*, PS\*, ES256/384, EdDSA); opaque access tokens and
 HMAC-signed tokens are refused.
 
@@ -105,11 +108,16 @@ who = ["*"]
 zenoh_put = ["@/**"]
 ```
 
-A request is covered when a rule's key expression *includes* all of it, so
-subscribing to `a/**` needs a rule that includes `a/**`, not merely `a/b`.
-`${device}` and `${user}` stand for the caller's device id or subject; a rule
-using one does not apply to a caller whose name is not one plain key
-segment, so a crafted name cannot widen it. A worked example is in
+A grant covers a request when its key expression *includes* all of it, so
+subscribing to `a/**` needs a grant that includes `a/**`, not merely `a/b`.
+A deny refuses any request that *reaches* its keys: with a deny on
+`secret/**`, subscribing to `**` is refused, whatever the grants say. Each
+delivered sample and each `get` reply is checked again by its own key.
+`${device}` and `${user}` stand for the caller's device id or subject. For a
+caller whose name is not one plain key segment, a grant using one does not
+apply, and a deny reads it as any segment, so a crafted name can neither
+widen a grant nor slip a deny. `email:` rules match only an address the
+issuer marks `email_verified: true`. A worked example is in
 `deploy/policy.example.toml`.
 
 ## The terminated WebSockets

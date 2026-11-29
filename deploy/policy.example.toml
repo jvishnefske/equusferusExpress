@@ -27,7 +27,9 @@ zenoh_sub = ["public/**"]
 ros_subscribe = ["chatter"]
 
 # Nobody writes Zenoh's admin space, whatever else they were granted.
+# A deny refuses any request that reaches its keys, so no grant's
+# wildcard (subscribing to **, say) gets past it.
 [[deny]]
 who = ["*"]
-zenoh_put = ["@/**"]
-zenoh_sub = ["@/**"]
+zenoh_put = ["@/**", "secret/**"]
+zenoh_sub = ["@/**", "secret/**"]

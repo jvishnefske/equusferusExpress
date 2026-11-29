@@ -216,17 +216,39 @@ impl Rule {
         }
     }
 
+    /// A grant covers a request when it includes all of it.
     fn covers(&self, p: &Principal, a: Action, resource: &str) -> bool {
         self.patterns(a).iter().any(|pat| match a {
             Action::Role => pat == resource,
             Action::KeySign => glob(pat, resource),
-            _ => key_covers(pat, p, resource),
+            _ => key_match(pat, p, resource, Match::Includes),
+        })
+    }
+
+    /// A deny touches a request when they share any key: subscribing to
+    /// `**` past a deny on `secret/**` would deliver secret samples.
+    fn touches(&self, p: &Principal, a: Action, resource: &str) -> bool {
+        self.patterns(a).iter().any(|pat| match a {
+            Action::Role => pat == resource,
+            Action::KeySign => glob(pat, resource),
+            _ => key_match(pat, p, resource, Match::Intersects),
         })
     }
 }
 
-/// Whether pattern `pat` (placeholders filled for `p`) includes `resource`.
-fn key_covers(pat: &str, p: &Principal, resource: &str) -> bool {
+#[derive(Clone, Copy, PartialEq)]
+enum Match {
+    /// A grant: the pattern includes all of the request. A placeholder that
+    /// cannot be filled makes the grant not apply.
+    Includes,
+    /// A deny: the pattern and the request share a key. A placeholder that
+    /// cannot be filled stands for any one segment (fail closed).
+    Intersects,
+}
+
+/// Whether pattern `pat` (placeholders filled for `p`) matches `resource`.
+fn key_match(pat: &str, p: &Principal, resource: &str, m: Match) -> bool {
+    let unfillable = m == Match::Intersects;
     let mut filled = pat.to_string();
     for (ph, value) in [
         ("${device}", match p {
@@ -241,13 +263,19 @@ fn key_covers(pat: &str, p: &Principal, resource: &str) -> bool {
         if filled.contains(ph) {
             match value {
                 Some(v) if plain_chunk(v) => filled = filled.replace(ph, v),
+                // A deny reads it as any one segment, so it still covers
+                // every key it could name; a grant does not apply.
+                _ if unfillable => filled = filled.replace(ph, "*"),
                 _ => return false,
             }
         }
     }
     match (keyexpr::new(filled.as_str()), keyexpr::new(resource)) {
-        (Ok(rule), Ok(req)) => rule.includes(req),
-        _ => false,
+        (Ok(rule), Ok(req)) if m == Match::Includes => rule.includes(req),
+        (Ok(rule), Ok(req)) => rule.intersects(req),
+        // A request that is not a key expression is refused by its caller;
+        // here a deny applies to it and a grant does not.
+        _ => unfillable,
     }
 }
 
@@ -266,8 +294,8 @@ impl Policy {
     /// The decision for `p` doing `a` on `resource` (a role name, a key
     /// expression, a ROS name without its leading `/`, or a key id).
     pub fn allows(&self, p: &Principal, a: Action, resource: &str) -> bool {
-        let hit = |rules: &[Rule]| rules.iter().any(|r| r.applies_to(p) && r.covers(p, a, resource));
-        !hit(&self.denies) && hit(&self.grants)
+        let denied = self.denies.iter().any(|r| r.applies_to(p) && r.touches(p, a, resource));
+        !denied && self.grants.iter().any(|r| r.applies_to(p) && r.covers(p, a, resource))
     }
 
     pub fn summary(&self) -> (usize, usize) {
@@ -437,6 +465,36 @@ mod tests {
         assert!(!p.allows(&admin, Action::ZenohPut, "@/router/config"));
         assert!(!p.allows(&admin, Action::ZenohPut, "@/**"));
         assert!(!p.allows(&Principal::Anonymous, Action::ZenohSub, "public/news"));
+    }
+
+    #[test]
+    fn a_deny_refuses_any_request_that_reaches_its_keys() {
+        let p = Policy::parse(
+            r#"
+            [[grant]]
+            who = ["*"]
+            zenoh_sub = ["**"]
+            zenoh_put = ["**"]
+            [[deny]]
+            who = ["*"]
+            zenoh_sub = ["secret/**"]
+            zenoh_put = ["secret/**"]
+            [[deny]]
+            who = ["device:*"]
+            zenoh_sub = ["private/${user}/**"]
+        "#,
+        )
+        .unwrap();
+        let u = user("u1", "a@example.org", &[]);
+        assert!(p.allows(&u, Action::ZenohSub, "public/**"));
+        for wide in ["**", "*/x", "secret/**", "secret/a", "*/**", "s*/**"] {
+            assert!(!p.allows(&u, Action::ZenohSub, wide), "{wide} reaches secret/**");
+        }
+        assert!(!p.allows(&u, Action::ZenohPut, "**"), "a wildcard delete is a put");
+        // ${user} cannot be filled for a device: it stands for any segment.
+        let d = device("sensor-1");
+        assert!(!p.allows(&d, Action::ZenohSub, "private/x/y"));
+        assert!(p.allows(&d, Action::ZenohSub, "public/x"));
     }
 
     #[test]
