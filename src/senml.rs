@@ -15,6 +15,9 @@ use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_RECORDS: usize = 1000;
+/// The largest pack /api/senml takes: room for MAX_RECORDS ordinary
+/// records, and a bound on what decoding one costs.
+pub const MAX_BODY: usize = 256 * 1024;
 const SUPPORTED_VERSION: i64 = 10;
 const RELATIVE_LIMIT: f64 = 268_435_456.0; // 2^28 s
 
@@ -76,9 +79,20 @@ const CBOR_LABELS: [(i64, &str); 15] = [
     (8, "vd"),
 ];
 
+fn too_many(n: usize) -> Result<(), Error> {
+    if n > MAX_RECORDS {
+        return err(format!("{n} records: at most {MAX_RECORDS} per pack"));
+    }
+    Ok(())
+}
+
 pub fn parse_json(body: &[u8]) -> Result<Vec<Fields>, Error> {
+    if body.len() > MAX_BODY {
+        return err(format!("a pack is at most {MAX_BODY} bytes"));
+    }
     let v: Value = serde_json::from_slice(body).map_err(|e| Error(format!("not JSON: {e}")))?;
     let Value::Array(records) = v else { return err("a pack is a JSON array of records") };
+    too_many(records.len())?;
     records
         .into_iter()
         .map(|r| match r {
@@ -90,9 +104,13 @@ pub fn parse_json(body: &[u8]) -> Result<Vec<Fields>, Error> {
 
 pub fn parse_cbor(body: &[u8]) -> Result<Vec<Fields>, Error> {
     use base64::Engine;
+    if body.len() > MAX_BODY {
+        return err(format!("a pack is at most {MAX_BODY} bytes"));
+    }
     use ciborium::value::Value as C;
     let v: C = ciborium::de::from_reader(body).map_err(|e| Error(format!("not CBOR: {e}")))?;
     let C::Array(records) = v else { return err("a pack is a CBOR array of records") };
+    too_many(records.len())?;
     let mut out = Vec::with_capacity(records.len());
     for r in records {
         let C::Map(pairs) = r else { return err("a record is a CBOR map") };
@@ -178,9 +196,7 @@ fn quantity_of(n: Option<&str>, bn: &str) -> String {
 
 /// Resolves a pack into readings.
 pub fn resolve(records: Vec<Fields>) -> Result<Vec<Reading>, Error> {
-    if records.len() > MAX_RECORDS {
-        return err(format!("{} records: at most {MAX_RECORDS} per pack", records.len()));
-    }
+    too_many(records.len())?;
     let (mut bn, mut bt, mut bu, mut bv, mut bs) = (String::new(), 0.0, None::<String>, 0.0, 0.0);
     let now = now();
     let mut out = Vec::with_capacity(records.len());
@@ -342,7 +358,9 @@ mod tests {
         }
         assert!(json(r#"[{"n":"a","v":1,"comment":"ignored"}]"#).is_ok(), "an unknown field without _ is ignored");
         let many = format!("[{}]", vec![r#"{"n":"a","v":1}"#; MAX_RECORDS + 1].join(","));
-        assert!(json(&many).unwrap_err().0.contains("at most"));
+        assert!(parse_json(many.as_bytes()).unwrap_err().0.contains("at most"), "refused at decoding");
+        let big = format!("[{}]", vec![r#"{}"#; MAX_BODY / 2].join(","));
+        assert!(parse_json(big.as_bytes()).unwrap_err().0.contains("bytes"));
     }
 
     #[test]
@@ -366,6 +384,15 @@ mod tests {
         assert_eq!(r[1].value, Measured::Number(612.0));
         assert_eq!(r[1].name, "urn:dev:sensor-7:co2", "bn carries over");
         assert_eq!(r[2].value, Measured::Other);
+
+        // A tiny body claiming an enormous array (or map) fails as truncated,
+        // without allocating for the claim.
+        for claim in [[0x9b_u8, 0, 0, 1, 0, 0, 0, 0, 0], [0xbb_u8, 0, 0, 1, 0, 0, 0, 0, 0]] {
+            assert!(parse_cbor(&claim).is_err());
+        }
+        let mut deep = vec![0x81_u8; 10_000];
+        deep.push(0x00);
+        assert!(parse_cbor(&deep).is_err(), "nesting is bounded");
 
         let mut must = Vec::new();
         let bad = C::Array(vec![C::Map(vec![(C::Integer((-300).into()), C::Integer(1.into())), (C::Integer(2.into()), C::Integer(1.into()))])]);
