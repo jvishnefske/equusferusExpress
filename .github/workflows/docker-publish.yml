@@ -6,8 +6,10 @@ name: Docker
 # documentation.
 
 on:
+  # The default branch is published by oci.yml (the flake's image, datever
+  # tags); this one builds the Dockerfile and publishes dev and v* tags.
   push:
-    branches: [ "main", "dev" ]
+    branches: [ "dev" ]
     # Publish semver tags as releases.
     tags: [ 'v*.*.*' ]
   pull_request:
