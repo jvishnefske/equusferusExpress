@@ -30,16 +30,23 @@ port=$((20000 + RANDOM % 20000)); idp=$((port + 1)); ros=$((port + 2)); zport=$(
 
 echo "== certificates"
 cd "$work"
+# Complete enough for strict X.509 checking (Python 3.13+ verifies with
+# VERIFY_X509_STRICT): the CA has basicConstraints and keyUsage, and every
+# certificate has key identifiers.
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=e2e-ca \
-  -keyout ca.key -out ca.crt 2>/dev/null
-openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=localhost -keyout server.key -out server.csr 2>/dev/null
-openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 1 -out server.crt \
-  -extfile <(printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth') 2>/dev/null
-openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=sensor-7 -keyout sensor-7.key -out sensor-7.csr 2>/dev/null
-openssl x509 -req -in sensor-7.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 1 -out sensor-7.crt \
-  -extfile <(printf 'extendedKeyUsage=clientAuth') 2>/dev/null
+  -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+  -addext "subjectKeyIdentifier=hash" -keyout ca.key -out ca.crt 2>/dev/null
+leaf() { # leaf <name> <extensions>
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$1" -keyout "$1.key" -out "$1.csr" 2>/dev/null
+  openssl x509 -req -in "$1.csr" -CA ca.crt -CAkey ca.key -CAcreateserial -days 1 -out "$1.crt" \
+    -extfile <(printf '%s\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n' "$2") 2>/dev/null
+}
+leaf server "subjectAltName=DNS:localhost,IP:127.0.0.1
+extendedKeyUsage=serverAuth"
+leaf sensor-7 "extendedKeyUsage=clientAuth"
 # A certificate from a CA the server does not trust.
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=sensor-9 \
+  -addext "keyUsage=critical,digitalSignature" -addext "extendedKeyUsage=clientAuth" \
   -keyout rogue.key -out rogue.crt 2>/dev/null
 
 echo "== token"

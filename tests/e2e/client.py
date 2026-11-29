@@ -28,6 +28,7 @@ def check(name, ok, detail=None):
 
 def ctx(cert=None):
     c = ssl.create_default_context(cafile=f"{D}/ca.crt")
+    c.verify_flags |= ssl.VERIFY_X509_STRICT  # as Python 3.13+ does by default
     if cert:
         c.load_cert_chain(f"{D}/{cert}.crt", f"{D}/{cert}.key")
     return c
