@@ -45,7 +45,7 @@ fn router(app: AppState) -> Router {
         .route("/api/telemetry", post(devices::telemetry))
         .route("/api/device/status", post(devices::status))
         .route("/api/device/{id}/config", get(devices::config))
-        .route("/api/senml", post(sensors::ingest))
+        .route("/api/senml", post(sensors::ingest).layer(DefaultBodyLimit::max(senml::MAX_BODY)))
         // admin
         .route("/admin", get(admin::page))
         .route("/static/{name}", get(admin::asset))
@@ -470,6 +470,8 @@ mod tests {
         assert_eq!(senml(&a, None, "application/senml+json", PACK.into()).await.0, StatusCode::UNAUTHORIZED);
         assert_eq!(senml(&a, dev("camera-1"), "application/senml+json", PACK.into()).await.0, StatusCode::FORBIDDEN, "no device role");
         assert_eq!(senml(&a, dev("sensor-7"), "text/plain", PACK.into()).await.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let huge = vec![b' '; senml::MAX_BODY + 1];
+        assert_eq!(senml(&a, dev("sensor-7"), "application/senml+json", huge).await.0, StatusCode::PAYLOAD_TOO_LARGE);
         let (st, e) = senml(&a, dev("sensor-7"), "application/senml+json", br#"[{"n":"a","v":1,"x_":0}]"#.to_vec()).await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert!(e["message"].as_str().unwrap().contains("must-understand"), "{e}");
