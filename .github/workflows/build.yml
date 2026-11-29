@@ -1,7 +1,4 @@
-# This workflow will install Python dependencies, run tests and lint with a variety of Python versions
-# For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-python
-
-name: Python package
+name: Build
 
 on:
   push:
@@ -10,18 +7,47 @@ on:
     branches: [ "main" , "dev"]
 
 jobs:
-  build:
+  server:
+    name: Server (Rust)
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy, rustfmt
+    - uses: Swatinem/rust-cache@v2
+    - name: Tools for the token test and the end-to-end run
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y softhsm2 python3-websockets python3-cryptography
+        # zenohd, static, from middleware's rolling release.
+        sudo curl -fsSL -o /usr/local/bin/zenohd \
+          https://github.com/jvishnefske/middleware/releases/download/main-latest/zenohd-x86_64-linux-musl
+        sudo chmod +x /usr/local/bin/zenohd
+    - name: Clippy
+      run: cargo clippy --locked --all-targets -- -D warnings
+    - name: Unit tests (with a SoftHSM token)
+      run: |
+        export SOFTHSM2_CONF="$RUNNER_TEMP/softhsm2.conf"
+        mkdir -p "$RUNNER_TEMP/tokens"
+        printf 'directories.tokendir = %s/tokens\nobjectstore.backend = file\n' "$RUNNER_TEMP" > "$SOFTHSM2_CONF"
+        softhsm2-util --init-token --free --label ci --so-pin 5678 --pin 1234
+        EQUUS_TEST_PKCS11_MODULE=/usr/lib/softhsm/libsofthsm2.so EQUUS_TEST_PKCS11_TOKEN=ci EQUUS_TEST_PKCS11_PIN=1234 \
+          cargo test --locked
+    - name: End to end (one port, SoftHSM, zenohd, rosbridge stand-in, test OIDC provider)
+      run: tests/e2e/run.sh
 
+  client:
+    name: Device client (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.10", "3.11"]
-
+        python-version: ["3.10", "3.11", "3.12"]
     steps:
     - uses: actions/checkout@v4
     - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v3
+      uses: actions/setup-python@v5
       with:
         python-version: ${{ matrix.python-version }}
     - name: Install dependencies
@@ -36,8 +62,8 @@ jobs:
         # exit-zero treats all errors as warnings. The GitHub editor is 127 chars wide
         flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
     - name: Test with pytest
-      run: |
-        pytest
+      run: pytest tests/client_test.py
+
   sonarqube:
     name: SonarQube
     runs-on: ubuntu-latest
@@ -47,9 +73,9 @@ jobs:
           fetch-depth: 0  # Shallow clones should be disabled for a better relevancy of analysis
       - name: test coverage
         run: |
-          python3 -m pip install -e .[dev]
+          python3 -m pip install -e .
           python3 -m pip install pytest coverage pytest-cov
-          coverage run -m pytest
+          coverage run -m pytest tests/client_test.py
           coverage report
           coverage xml
       - name: SonarQube Scan

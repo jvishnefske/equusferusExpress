@@ -1,72 +1,51 @@
-
+# equus-express and the zenohd it carries browsers to. equus-express owns
+# TLS on its port (devices by client certificate, people by OpenID Connect),
+# so nothing in front of it may terminate TLS.
+#
+# ./config holds: tls.crt, tls.key (the server's certificate), device-ca.crt
+# (what device certificates chain to), policy.toml (see
+# deploy/policy.example.toml) and pkcs11.pin. Everything that names a
+# deployment (the public URL, the OIDC issuer and client) goes in .env; see
+# README.md, "Settings".
 services:
-  fastapi:
-    environment:
-      - DOMAIN=${DOMAIN}
-      - UVICORN_LOG_LEVEL=debug
+  equus:
     build: .
     restart: unless-stopped
-    expose:
-      - 8000
-    networks:
-      - web
-    labels:
-      - "traefik.enable=true"
-      - "traefik.http.routers.fastapi.rule=Host(`${DOMAIN}`)"
-      - "traefik.http.routers.fastapi.entrypoints=websecure"
-      - "traefik.http.routers.fastapi.tls.certresolver=letsencrypt"
-
-  traefik:
-    image: traefik:v3.0
-    container_name: traefik
-    restart: unless-stopped
     ports:
-      - "80:80"
-      - "443:443"
-      - "8080:8080"
+      - "443:8443"
+    env_file: .env
     environment:
-      - DOMAIN=${DOMAIN}
-      - LETSENCRYPT_EMAIL=${LETSENCRYPT_EMAIL}
+      EQUUS_TLS_CERT: /run/equus/tls.crt
+      EQUUS_TLS_KEY: /run/equus/tls.key
+      EQUUS_CLIENT_CA: /run/equus/device-ca.crt
+      EQUUS_POLICY: /run/equus/policy.toml
+      EQUUS_PKCS11_PIN_FILE: /run/secrets/pkcs11_pin
+      EQUUS_ZENOH_CONNECT: tcp/zenohd:7447
+      # EQUUS_ROSBRIDGE_URL: ws://rosbridge:9090
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-      - traefik-data:/data
-    networks:
-      - web
-    command:
-      # Entry points
-      - --entrypoints.web.address=:80
-      - --entrypoints.websecure.address=:443
-      - --entrypoints.websecure.http3
+      - ./config:/run/equus:ro
+      - equus-data:/var/lib/equus-express
+    secrets:
+      - pkcs11_pin
+    # With a TPM (tpm2-pkcs11): pass the resource manager through and add
+    # the group that owns it on the host.
+    # devices:
+    #   - /dev/tpmrm0:/dev/tpmrm0
+    # group_add:
+    #   - tss
+    depends_on:
+      - zenohd
 
-      # Docker provider
-      - --providers.docker=true
-      - --providers.docker.exposedbydefault=false
+  # Not published: only equus-express reaches it, so every browser
+  # operation has gone through the policy first.
+  zenohd:
+    image: eclipse/zenoh:1.10.2
+    restart: unless-stopped
+    command: ["--listen", "tcp/0.0.0.0:7447", "--no-multicast-scouting"]
 
-      # SSL certificates
-      - --certificatesresolvers.letsencrypt.acme.email=${LETSENCRYPT_EMAIL}
-      - --certificatesresolvers.letsencrypt.acme.storage=/data/acme.json
-      - --certificatesresolvers.letsencrypt.acme.tlschallenge=true
-
-      # HTTP to HTTPS redirect
-      - --entrypoints.web.http.redirections.entrypoint.to=websecure
-      - --entrypoints.web.http.redirections.entrypoint.scheme=https
-      
-      # Dashboard
-      - --api.dashboard=true
-      - --api.insecure=true
-      
-      # Logging
-      - --log.level=INFO
-    labels:
-      - traefik.enable=true
-      - traefik.http.routers.dashboard.rule=Host(`traefik.${DOMAIN}`)
-      - traefik.http.routers.dashboard.entrypoints=websecure
-      - traefik.http.routers.dashboard.tls.certresolver=letsencrypt
-      - traefik.http.routers.dashboard.service=api@internal
-
-networks:
-  web:
-    driver: bridge
+secrets:
+  pkcs11_pin:
+    file: ./config/pkcs11.pin
 
 volumes:
-  traefik-data:
+  equus-data:

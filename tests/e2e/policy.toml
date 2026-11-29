@@ -1,0 +1,35 @@
+# The policy tests/e2e runs with (and a worked example of the format).
+
+# People in the admin group: the admin page, the keys, all of Zenoh and ROS
+# except what the deny below takes away.
+[[grant]]
+who = ["group:equus-admins"]
+roles = ["admin", "keys-admin"]
+key_sign = ["slot-*"]
+zenoh_put = ["**"]
+zenoh_sub = ["**"]
+zenoh_get = ["**"]
+ros_publish = ["**"]
+ros_subscribe = ["**"]
+ros_call = ["**"]
+
+# Devices: their own API, their own corner of Zenoh, one ROS topic each.
+[[grant]]
+who = ["device:sensor-*"]
+roles = ["device"]
+zenoh_put = ["devices/${device}/**"]
+zenoh_sub = ["devices/${device}/cmd/**"]
+
+# Anyone signed in may read the public telemetry and the chatter topic.
+[[grant]]
+who = ["*"]
+zenoh_sub = ["public/**"]
+ros_subscribe = ["chatter"]
+
+# Nobody writes Zenoh's admin space, whatever else they were granted.
+# A deny refuses any request that reaches its keys, so no grant's
+# wildcard (subscribing to **, say) gets past it.
+[[deny]]
+who = ["*"]
+zenoh_put = ["@/**", "secret/**"]
+zenoh_sub = ["@/**", "secret/**"]
