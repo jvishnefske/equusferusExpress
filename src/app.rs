@@ -160,13 +160,34 @@ fn is_ws_upgrade(parts: &Parts) -> bool {
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
 }
 
+/// A request a browser sent from a page that is not ours: it carries an
+/// Origin, and that Origin is not this server's.
+fn foreign_origin(parts: &Parts, app: &App) -> bool {
+    let origin = parts.headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    origin.is_some() && origin.map(str::to_string) != app.origin()
+}
+
+/// Whether a request changes something or opens a socket: what a foreign
+/// page must not do with credentials the browser adds by itself (a session
+/// cookie, or a client certificate installed in the browser).
+fn changes_state(parts: &Parts) -> bool {
+    !matches!(parts.method, Method::GET | Method::HEAD) || is_ws_upgrade(parts)
+}
+
 impl FromRequestParts<AppState> for Principal {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, app: &AppState) -> Result<Self, ApiError> {
         // 1. A verified client certificate on this connection, or one the
         //    trusted proxy forwards (and only the trusted proxy).
+        //    A browser sends an installed client certificate on its own, as it
+        //    does a cookie, so a foreign page gets the same refusal.
         if let Some(conn) = parts.extensions.get::<ConnInfo>() {
+            let has_device = conn.device.is_some()
+                || (conn.proxy.is_some() && parts.headers.contains_key(crate::tls::FORWARDED_CERT));
+            if has_device && changes_state(parts) && foreign_origin(parts, app) {
+                return Err(ApiError::Forbidden("cross-origin request with a client certificate".into()));
+            }
             if let Some(d) = &conn.device {
                 return Ok(Principal::Device(d.clone()));
             }
@@ -207,11 +228,9 @@ impl FromRequestParts<AppState> for Principal {
         //    anything that changes state and for WebSocket upgrades.
         if let Some(id) = session_cookie(parts) {
             if let Some(u) = oidc.session(&id) {
-                let origin = parts.headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
-                let ours = app.origin();
-                let must = !matches!(parts.method, Method::GET | Method::HEAD) || is_ws_upgrade(parts);
-                let matches = origin.is_some() && origin.map(str::to_string) == ours;
-                if !matches && (must || origin.is_some()) {
+                let has_origin = parts.headers.contains_key(header::ORIGIN);
+                // Changing state needs our Origin; any foreign one is refused.
+                if (changes_state(parts) && !has_origin) || foreign_origin(parts, app) {
                     return Err(ApiError::Forbidden("cross-origin request with a session cookie".into()));
                 }
                 return Ok(Principal::User(u));
