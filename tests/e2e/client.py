@@ -12,6 +12,26 @@ import sys
 from urllib.parse import urlparse
 
 import websockets
+import websockets.exceptions
+
+try:  # websockets 14+: the asyncio client, `additional_headers`, InvalidStatus
+    from websockets.asyncio.client import connect as _connect
+
+    def ws_connect(uri, ssl, headers=None, origin=None):
+        return _connect(uri, ssl=ssl, additional_headers=headers, origin=origin)
+
+    def rejected_status(e):
+        return e.response.status_code
+
+    WsRejected = websockets.exceptions.InvalidStatus
+except ImportError:  # websockets 10-13: the legacy client
+    def ws_connect(uri, ssl, headers=None, origin=None):
+        return websockets.connect(uri, ssl=ssl, extra_headers=headers, origin=origin)
+
+    def rejected_status(e):
+        return e.status_code
+
+    WsRejected = websockets.exceptions.InvalidStatusCode
 
 PORT = int(os.environ["E2E_PORT"])
 IDP = int(os.environ["E2E_IDP_PORT"])
@@ -189,9 +209,9 @@ async def until(ws, pred, timeout=5):
 async def zenoh(admin, reader, cookie):
     print("Zenoh over WebSocket, terminated and policed")
     uri = f"wss://localhost:{PORT}/zenoh"
-    async with websockets.connect(uri, ssl=ctx(), extra_headers={"authorization": f"Bearer {admin}"}) as a, \
-               websockets.connect(uri, ssl=ctx("sensor-7")) as d, \
-               websockets.connect(uri, ssl=ctx(), extra_headers={"authorization": f"Bearer {reader}"}) as r:
+    async with ws_connect(uri, ctx(), headers={"authorization": f"Bearer {admin}"}) as a, \
+               ws_connect(uri, ctx("sensor-7")) as d, \
+               ws_connect(uri, ctx(), headers={"authorization": f"Bearer {reader}"}) as r:
         await a.send(json.dumps({"op": "subscribe", "id": 1, "key": "devices/**"}))
         check("an admin subscribes to devices/**", (await recv_json(a)).get("op") == "ok")
         await asyncio.sleep(0.5)
@@ -217,11 +237,11 @@ async def zenoh(admin, reader, cookie):
         await r.send(json.dumps({"op": "subscribe", "id": 1, "key": "public/**"}))
         check("a reader subscribes to public/**", (await recv_json(r)).get("op") == "ok")
     try:
-        async with websockets.connect(uri, ssl=ctx(), extra_headers={"cookie": cookie}):
+        async with ws_connect(uri, ctx(), headers={"cookie": cookie}):
             check("a cookie WebSocket without our Origin is refused", False, "connected")
-    except websockets.exceptions.InvalidStatusCode as e:
-        check("a cookie WebSocket without our Origin is refused", e.status_code == 403, e.status_code)
-    async with websockets.connect(uri, ssl=ctx(), extra_headers={"cookie": cookie}, origin=ORIGIN) as c:
+    except WsRejected as e:
+        check("a cookie WebSocket without our Origin is refused", rejected_status(e) == 403, rejected_status(e))
+    async with ws_connect(uri, ctx(), headers={"cookie": cookie}, origin=ORIGIN) as c:
         await c.send(json.dumps({"op": "subscribe", "id": 1, "key": "public/**"}))
         check("with our Origin it opens", (await recv_json(c)).get("op") == "ok")
 
@@ -229,8 +249,8 @@ async def zenoh(admin, reader, cookie):
 async def ros(admin, reader):
     print("rosbridge over WebSocket, terminated and policed")
     uri = f"wss://localhost:{PORT}/ros"
-    async with websockets.connect(uri, ssl=ctx(), extra_headers={"authorization": f"Bearer {admin}"}) as a, \
-               websockets.connect(uri, ssl=ctx(), extra_headers={"authorization": f"Bearer {reader}"}) as r:
+    async with ws_connect(uri, ctx(), headers={"authorization": f"Bearer {admin}"}) as a, \
+               ws_connect(uri, ctx(), headers={"authorization": f"Bearer {reader}"}) as r:
         await r.send(json.dumps({"op": "subscribe", "topic": "/chatter", "type": "std_msgs/String"}))
         await asyncio.sleep(0.3)
         await a.send(json.dumps({"op": "publish", "topic": "/chatter", "msg": {"data": "hello"}}))
