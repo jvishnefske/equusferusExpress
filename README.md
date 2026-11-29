@@ -206,8 +206,25 @@ EQUUS_CLIENT_CERT=sensor-7.crt EQUUS_CLIENT_KEY=sensor-7.key EQUUS_CA=ca.crt \
 
 ## Run it
 
+Every push to `main` publishes the image, built by the flake, to
+`ghcr.io/jvishnefske/equusferusexpress`, tagged with its datever (the
+commit's time in UTC, `YYYY.MM.DD.HHMMSS`) and `latest`, and signed with
+cosign (keyless, by the `OCI image` workflow):
+
 ```sh
-docker compose up -d      # equus-express on :443 and an internal zenohd; see docker-compose.yml
+docker pull ghcr.io/jvishnefske/equusferusexpress:latest
+cosign verify ghcr.io/jvishnefske/equusferusexpress:latest \
+  --certificate-identity-regexp '^https://github.com/jvishnefske/equusferusExpress/.github/workflows/oci.yml@' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+The image has no shell and runs as uid 65532; its state directory
+`/var/lib/equus-express` is a volume. Its PKCS#11 modules are
+`/usr/lib/pkcs11/libtpm2_pkcs11.so` (a TPM: pass `/dev/tpmrm0` through) and
+`/usr/lib/pkcs11/libsofthsm2.so` (SoftHSM: set `SOFTHSM2_CONF`).
+
+```sh
+docker compose up -d      # builds the Dockerfile: equus-express on :443 and an internal zenohd
 ```
 
 `./config` holds the server certificate (`tls.crt`, `tls.key`), the device
@@ -289,7 +306,16 @@ proxy without this setup: equus-express would see every device as anonymous.
 ```sh
 cargo test                # unit and router tests (in-memory chip and database)
 tests/e2e/run.sh          # one live port: SoftHSM, zenohd, a rosbridge stand-in, a test OIDC provider
+
+nix build                 # the server (the build runs the tests)
+nix build .#image         # the OCI image (docker-archive): docker load -i result
+nix eval --raw .#lib.datever   # the tag it is published with
+nix develop               # cargo, clippy, SoftHSM, openssl, Traefik, Python for tests/e2e
 ```
+
+`nix/package.nix` pins the middleware git dependency by the hash of its
+source; update `outputHashes` when `Cargo.lock` moves to another revision
+(the build prints the new hash).
 
 `cargo test` also runs against a real token when
 `EQUUS_TEST_PKCS11_MODULE`, `EQUUS_TEST_PKCS11_TOKEN` and

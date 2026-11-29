@@ -40,6 +40,15 @@ jobs:
     - name: End to end (one port, SoftHSM, zenohd, Traefik, rosbridge stand-in, test OIDC provider)
       run: tests/e2e/run.sh
 
+  nix:
+    name: Nix (package with tests, OCI image)
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: cachix/install-nix-action@v31
+    - name: nix flake check (builds the package, its tests, and the image)
+      run: nix flake check -L
+
   client:
     name: Device client (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
