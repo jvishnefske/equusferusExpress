@@ -3,7 +3,7 @@
 //! certificate says, not what an `X-Device-Id` header claims. The admin
 //! routes, open before, need the `admin` role.
 
-use crate::app::{ApiError, AppState, ConnInfo};
+use crate::app::{client_ip, ApiError, AppState, ConnInfo};
 use crate::identity::{Device, Principal};
 use axum::extract::{Path, Query, State};
 use axum::{Extension, Json};
@@ -140,12 +140,13 @@ pub struct Registration {
 pub async fn register(
     State(app): State<AppState>,
     Extension(conn): Extension<ConnInfo>,
+    headers: axum::http::HeaderMap,
     p: Principal,
     Json(r): Json<Registration>,
 ) -> Result<Json<Value>, ApiError> {
     let d = device(&app, &p)?;
     same_device(r.device_id.as_deref(), &d)?;
-    let (id, key, ip) = (d.id.clone(), spki_pem(&d.spki_der), conn.peer.ip().to_string());
+    let (id, key, ip) = (d.id.clone(), spki_pem(&d.spki_der), client_ip(&conn, &headers).to_string());
     let info = json!({"subject": d.subject, "fingerprint": d.fingerprint, "sans": d.sans}).to_string();
     app.db
         .run(move |c| {

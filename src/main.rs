@@ -109,7 +109,12 @@ async fn start() -> Result<(), String> {
     let cfg = config::Config::from_env()?;
     let policy_text = std::fs::read_to_string(&cfg.policy).map_err(|e| format!("{}: {e}", cfg.policy.display()))?;
     let policy = policy::Policy::parse(&policy_text).map_err(|e| format!("{}: {e}", cfg.policy.display()))?;
-    let tls = tls::server_config(&cfg.tls_cert, &cfg.tls_key, cfg.client_ca.as_deref())?;
+    let (tls, trust) = tls::server_config(
+        &cfg.tls_cert,
+        &cfg.tls_key,
+        cfg.client_ca.as_deref(),
+        cfg.proxy_ca.as_deref().map(|ca| (ca, cfg.proxy_names.as_slice())),
+    )?;
     let db = devices::Db::open(&cfg.db)?;
 
     let p11 = cfg.pkcs11.clone();
@@ -129,6 +134,7 @@ async fn start() -> Result<(), String> {
         listen = %cfg.listen,
         token = %token,
         mtls = cfg.client_ca.is_some(),
+        proxy = %cfg.proxy_names.join(","),
         oidc = oidc.as_ref().map(|o| o.discovery.issuer.as_str()).unwrap_or("off"),
         "equus-express up"
     );
@@ -141,6 +147,7 @@ async fn start() -> Result<(), String> {
         db,
         zenoh: OnceLock::new(),
         stats: Stats::default(),
+        trust,
     });
     connect_zenoh(app.clone());
     tls::serve(listener, tls, router(app.clone()), app).await;
@@ -193,6 +200,8 @@ mod tests {
             tls_cert: "/dev/null".into(),
             tls_key: "/dev/null".into(),
             client_ca: None,
+            proxy_ca: None,
+            proxy_names: vec![],
             oidc: None,
             policy: "/dev/null".into(),
             db: ":memory:".into(),
@@ -209,8 +218,12 @@ mod tests {
             db: devices::Db::memory(),
             zenoh: OnceLock::new(),
             stats: Stats::default(),
+            trust: tls::testpki::trust(&DEVICES, Some((&PROXIES, &["traefik"]))),
         })
     }
+
+    static DEVICES: std::sync::LazyLock<tls::testpki::Ca> = std::sync::LazyLock::new(|| tls::testpki::Ca::new("devices"));
+    static PROXIES: std::sync::LazyLock<tls::testpki::Ca> = std::sync::LazyLock::new(|| tls::testpki::Ca::new("proxies"));
 
     fn dev(id: &str) -> Option<Device> {
         Some(Device { id: id.into(), subject: format!("CN={id}"), fingerprint: "ab".repeat(32), sans: vec![], spki_der: vec![0x30, 0] })
@@ -222,7 +235,7 @@ mod tests {
             req = req.header("content-type", "application/json");
         }
         let mut req = req.body(body.map(|b| Body::from(b.to_string())).unwrap_or_default()).unwrap();
-        req.extensions_mut().insert(ConnInfo { peer: "10.0.0.9:5000".parse().unwrap(), device: who });
+        req.extensions_mut().insert(ConnInfo { peer: "10.0.0.9:5000".parse().unwrap(), device: who, proxy: None });
         let r = router(app.clone()).oneshot(req).await.unwrap();
         let status = r.status();
         let bytes = r.into_body().collect().await.unwrap().to_bytes();
@@ -317,10 +330,57 @@ mod tests {
         assert_eq!(list["keys"].as_array().unwrap().len(), 2);
     }
 
+    /// A request as the trusted proxy (or not) sends it, with headers.
+    async fn proxied(app: &AppState, proxy: bool, method: &str, path: &str, headers: &[(&str, &str)], body: Option<Value>) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(path);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        if body.is_some() {
+            req = req.header("content-type", "application/json");
+        }
+        let mut req = req.body(body.map(|b| Body::from(b.to_string())).unwrap_or_default()).unwrap();
+        let conn = ConnInfo {
+            peer: "172.16.0.2:40000".parse().unwrap(),
+            device: None,
+            proxy: proxy.then(|| "traefik".to_string()),
+        };
+        req.extensions_mut().insert(conn);
+        let r = router(app.clone()).oneshot(req).await.unwrap();
+        let status = r.status();
+        let bytes = r.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn the_trusted_proxy_forwards_device_certificates_and_nobody_else_can() {
+        let a = app();
+        let fwd = tls::testpki::traefik_header(&[&DEVICES.leaf("sensor-7")]);
+        let hdr = [("x-forwarded-tls-client-cert", fwd.as_str()), ("x-forwarded-for", "203.0.113.5, 198.51.100.7")];
+        let (st, _) = proxied(&a, true, "POST", "/api/register", &hdr, Some(json!({"device_id": "sensor-7"}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, info) = proxied(&a, true, "GET", "/api/device/info", &hdr, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(info["device_id"], "sensor-7");
+        assert_eq!(info["ip_address"], "198.51.100.7", "the address the proxy saw, not the proxy's");
+
+        // The same header on a connection that is not the proxy is ignored.
+        assert_eq!(proxied(&a, false, "GET", "/api/device/info", &hdr, None).await.0, StatusCode::UNAUTHORIZED);
+        // A certificate from another CA, through the proxy, is refused.
+        let rogue = tls::testpki::traefik_header(&[&tls::testpki::Ca::new("rogue").leaf("sensor-7")]);
+        let (st, _) = proxied(&a, true, "GET", "/api/device/info", &[("x-forwarded-tls-client-cert", rogue.as_str())], None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        // Two forwarded certificates are a bad request.
+        let two = [("x-forwarded-tls-client-cert", fwd.as_str()), ("x-forwarded-tls-client-cert", fwd.as_str())];
+        assert_eq!(proxied(&a, true, "GET", "/api/device/info", &two, None).await.0, StatusCode::BAD_REQUEST);
+        // Through the proxy without a device certificate: anonymous, as a browser is before signing in.
+        assert_eq!(proxied(&a, true, "GET", "/api/device/info", &[], None).await.0, StatusCode::UNAUTHORIZED);
+    }
+
     #[tokio::test]
     async fn every_answer_carries_the_security_headers() {
         let mut req = Request::builder().uri("/health").body(Body::empty()).unwrap();
-        req.extensions_mut().insert(ConnInfo { peer: "127.0.0.1:1".parse().unwrap(), device: None });
+        req.extensions_mut().insert(ConnInfo { peer: "127.0.0.1:1".parse().unwrap(), device: None, proxy: None });
         let r = router(app()).oneshot(req).await.unwrap();
         assert_eq!(r.status(), StatusCode::OK);
         let csp = r.headers().get("content-security-policy").unwrap().to_str().unwrap();

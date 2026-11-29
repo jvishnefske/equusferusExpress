@@ -21,6 +21,13 @@ pub struct Config {
     /// EQUUS_CLIENT_CA: the CA bundle (PEM) device certificates chain to.
     /// Without it no client certificate is asked for.
     pub client_ca: Option<PathBuf>,
+    /// EQUUS_PROXY_CA / EQUUS_PROXY_NAMES: a TLS-terminating proxy that does
+    /// the device mTLS and forwards the certificate (Traefik's
+    /// passTLSClientCert). The proxy's own client certificate chains to the
+    /// CA and its CN is one of the names; only then is
+    /// X-Forwarded-Tls-Client-Cert read.
+    pub proxy_ca: Option<PathBuf>,
+    pub proxy_names: Vec<String>,
     pub oidc: Option<OidcConfig>,
     /// EQUUS_POLICY: the access policy (TOML). Required: no policy, no access.
     pub policy: PathBuf,
@@ -138,6 +145,10 @@ impl Config {
             tls_cert: required("EQUUS_TLS_CERT")?.into(),
             tls_key: required("EQUUS_TLS_KEY")?.into(),
             client_ca: var("EQUUS_CLIENT_CA").map(Into::into),
+            proxy_ca: var("EQUUS_PROXY_CA").map(Into::into),
+            proxy_names: var("EQUUS_PROXY_NAMES")
+                .map(|s| s.split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect())
+                .unwrap_or_default(),
             oidc,
             policy: required("EQUUS_POLICY")?.into(),
             db: var("EQUUS_DB").unwrap_or_else(|| "/var/lib/equus-express/equus.db".into()).into(),

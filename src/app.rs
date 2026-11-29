@@ -25,6 +25,8 @@ pub struct App {
     /// Set once the background connect to zenohd succeeds.
     pub zenoh: std::sync::OnceLock<zenoh::Session>,
     pub stats: Stats,
+    /// The device CA and, if configured, the trusted proxy (tls.rs).
+    pub trust: crate::tls::Trust,
 }
 
 pub type AppState = Arc<App>;
@@ -52,7 +54,29 @@ impl Stats {
 #[derive(Clone, Debug)]
 pub struct ConnInfo {
     pub peer: SocketAddr,
+    /// A device certificate on this connection.
     pub device: Option<Device>,
+    /// This connection is the trusted proxy (its certificate's CN): its
+    /// forwarded device certificates are read.
+    pub proxy: Option<String>,
+}
+
+/// The client's address: the peer, or for the trusted proxy the address it
+/// saw (the last X-Forwarded-For entry, the one the proxy itself added).
+pub fn client_ip(conn: &ConnInfo, headers: &axum::http::HeaderMap) -> std::net::IpAddr {
+    if conn.proxy.is_some() {
+        let last = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .last()
+            .and_then(|ip| ip.trim().parse().ok());
+        if let Some(ip) = last {
+            return ip;
+        }
+    }
+    conn.peer.ip()
 }
 
 #[derive(Debug)]
@@ -140,9 +164,28 @@ impl FromRequestParts<AppState> for Principal {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, app: &AppState) -> Result<Self, ApiError> {
-        // 1. A verified client certificate on this connection.
-        if let Some(d) = parts.extensions.get::<ConnInfo>().and_then(|c| c.device.clone()) {
-            return Ok(Principal::Device(d));
+        // 1. A verified client certificate on this connection, or one the
+        //    trusted proxy forwards (and only the trusted proxy).
+        if let Some(conn) = parts.extensions.get::<ConnInfo>() {
+            if let Some(d) = &conn.device {
+                return Ok(Principal::Device(d.clone()));
+            }
+            if let Some(proxy) = &conn.proxy {
+                let mut values = parts.headers.get_all(crate::tls::FORWARDED_CERT).iter();
+                if let Some(v) = values.next() {
+                    if values.next().is_some() {
+                        return Err(ApiError::BadRequest("more than one forwarded client certificate".into()));
+                    }
+                    let v = v.to_str().map_err(|_| ApiError::Unauthenticated)?;
+                    return match crate::tls::forwarded_device(&app.trust, v) {
+                        Ok(d) => Ok(Principal::Device(d)),
+                        Err(e) => {
+                            tracing::info!(%proxy, "forwarded certificate refused: {e}");
+                            Err(ApiError::Unauthenticated)
+                        }
+                    };
+                }
+            }
         }
         let Some(oidc) = &app.oidc else { return Ok(Principal::Anonymous) };
         // 2. A bearer token.
