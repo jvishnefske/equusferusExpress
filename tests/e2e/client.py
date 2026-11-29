@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""The end-to-end checks tests/e2e/run.sh runs against a live server: one
+TLS port, devices by certificate, people by OIDC session or bearer token,
+the key API, and the Zenoh and ROS WebSockets with their policy."""
+import asyncio
+import base64
+import http.client
+import json
+import os
+import ssl
+import sys
+from urllib.parse import urlparse
+
+import websockets
+
+PORT = int(os.environ["E2E_PORT"])
+IDP = int(os.environ["E2E_IDP_PORT"])
+D = os.environ["E2E_DIR"]
+ORIGIN = f"https://localhost:{PORT}"
+failures = []
+
+
+def check(name, ok, detail=None):
+    print(("  ok   " if ok else "  FAIL ") + name + ("" if ok else f"  ({detail})"))
+    if not ok:
+        failures.append(name)
+
+
+def ctx(cert=None):
+    c = ssl.create_default_context(cafile=f"{D}/ca.crt")
+    if cert:
+        c.load_cert_chain(f"{D}/{cert}.crt", f"{D}/{cert}.key")
+    return c
+
+
+def call(method, path, c=None, body=None, headers=None, host="localhost", port=PORT):
+    conn = (http.client.HTTPSConnection(host, port, context=c or ctx(), timeout=10) if port == PORT
+            else http.client.HTTPConnection(host, port, timeout=10))
+    h = dict(headers or {})
+    data = None
+    if body is not None:
+        data = json.dumps(body)
+        h["content-type"] = "application/json"
+    try:
+        conn.request(method, path, body=data, headers=h)
+        r = conn.getresponse()
+        raw = r.read()
+    except TimeoutError as e:
+        raise TimeoutError(f"{method} {host}:{port}{path}: no answer in 10 s") from e
+    try:
+        j = json.loads(raw)
+    except ValueError:
+        j = raw.decode(errors="replace")
+    return r.status, dict(r.getheaders()), j
+
+
+def bearer(user):
+    _, _, j = call("GET", f"/issue?user={user}", host="127.0.0.1", port=IDP)
+    return j["access_token"]
+
+
+def b64u(b):
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+
+def device_api():
+    print("device API over mTLS")
+    dev = ctx("sensor-7")
+    s, _, _ = call("POST", "/api/register", dev, {"device_id": "sensor-7", "public_key": "ignored"})
+    check("a device registers with its certificate", s == 200, s)
+    s, _, _ = call("POST", "/api/telemetry", dev, {"device_id": "sensor-7", "timestamp": "t", "data": {"temp": 21}})
+    check("and posts telemetry", s == 200, s)
+    s, _, j = call("GET", "/api/device/info", dev)
+    check("and reads its info", s == 200 and j.get("device_id") == "sensor-7", j)
+    s, _, _ = call("POST", "/api/telemetry", dev, {"device_id": "sensor-8", "timestamp": "t", "data": {}})
+    check("but cannot post as another device", s == 403, s)
+    s, _, _ = call("GET", "/api/device/info")
+    check("no certificate, no device API", s == 401, s)
+    try:
+        call("GET", "/health", ctx("rogue"))
+        check("a certificate from another CA fails the handshake", False, "connected")
+    except (ssl.SSLError, ConnectionError, OSError):
+        check("a certificate from another CA fails the handshake", True)
+
+
+def browser_login():
+    print("OIDC browser login on the same port")
+    s, h, _ = call("GET", "/auth/login?next=/admin")
+    loc = h.get("location", "")
+    check("login redirects to the provider with PKCE", s in (302, 303, 307) and "code_challenge=" in loc, loc)
+    u = urlparse(loc)
+    s, h, _ = call("GET", f"{u.path}?{u.query}", host="127.0.0.1", port=IDP)
+    back = urlparse(h.get("location", ""))
+    s, h, _ = call("GET", f"{back.path}?{back.query}")
+    cookie = h.get("set-cookie", "").split(";")[0]
+    check("the callback sets an HttpOnly session cookie", s in (302, 303, 307) and "HttpOnly" in h.get("set-cookie", ""), h)
+    s, _, page = call("GET", "/admin", headers={"cookie": cookie})
+    check("the admin page opens with it", s == 200 and "Equus Express" in str(page), s)
+    s, _, j = call("GET", "/api/admin/status", headers={"cookie": cookie})
+    check("admin status names the person", s == 200 and "admin@example.org" in j.get("principal", ""), j)
+    gen = {"algorithm": {"name": "ECDSA", "namedCurve": "P-256"}, "extractable": False, "keyUsages": ["sign"]}
+    s, _, _ = call("POST", "/api/subtle/generateKey", body=gen, headers={"cookie": cookie})
+    check("a cookie POST without Origin is refused (CSRF)", s == 403, s)
+    s, _, _ = call("POST", "/api/subtle/generateKey", body=gen, headers={"cookie": cookie, "origin": "https://evil.example"})
+    check("a cookie POST from another origin is refused", s == 403, s)
+    s, _, j = call("POST", "/api/subtle/generateKey", body=gen, headers={"cookie": cookie, "origin": ORIGIN})
+    check("a cookie POST from our own page works", s == 200 and j["privateKey"]["extractable"] is False, j)
+    return cookie
+
+
+def bearer_and_keys():
+    print("bearer tokens and the SubtleCrypto API")
+    admin, reader = bearer("admin"), bearer("reader")
+    s, _, _ = call("GET", "/api/admin/status", headers={"authorization": f"Bearer {reader}"})
+    check("a reader's token is not an admin's", s == 403, s)
+    h, p, sig = admin.split(".")
+    forged = f"{h}.{p}.{sig[:-4]}AAAA"
+    s, _, _ = call("GET", "/api/admin/status", headers={"authorization": f"Bearer {forged}"})
+    check("a forged signature is refused", s == 401, s)
+    hs = b64u(json.dumps({"alg": "HS256", "typ": "JWT"}).encode()) + "." + p + ".x"
+    s, _, _ = call("GET", "/api/admin/status", headers={"authorization": f"Bearer {hs}"})
+    check("an HMAC token is refused", s == 401, s)
+    s, _, _ = call("GET", "/api/admin/status", headers={"authorization": f"Bearer {bearer_wrong_aud()}"})
+    check("a token for another audience is refused", s == 401, s)
+
+    A = {"authorization": f"Bearer {admin}"}
+    s, _, pair = call("POST", "/api/subtle/generateKey", headers=A,
+                      body={"algorithm": {"name": "ECDSA", "namedCurve": "P-256"}, "extractable": False, "keyUsages": ["sign", "verify"]})
+    check("generateKey makes a key in the token", s == 200, pair)
+    key = pair["privateKey"]["id"]
+    alg = {"name": "ECDSA", "hash": "SHA-256"}
+    data = b64u(b"telemetry digest")
+    s, _, j = call("POST", "/api/subtle/sign", headers=A, body={"algorithm": alg, "key": key, "data": data})
+    check("sign returns raw r||s", s == 200 and len(base64.urlsafe_b64decode(j["signature"] + "==")) == 64, j)
+    s, _, v = call("POST", "/api/subtle/verify", headers=A, body={"algorithm": alg, "key": pair["publicKey"]["id"], "signature": j["signature"], "data": data})
+    check("verify accepts it", s == 200 and v["valid"] is True, v)
+    s, _, c = call("POST", "/api/subtle/csr", headers=A, body={"key": key, "subject": {"commonName": "e2e"}, "subjectAltNames": {"dns": ["e2e.local"]}})
+    check("csr signs a PKCS#10 request in the token", s == 200 and "BEGIN CERTIFICATE REQUEST" in c.get("pem", ""), c)
+    with open(f"{D}/e2e.csr", "w") as f:
+        f.write(c.get("pem", ""))
+    s, _, e = call("POST", "/api/subtle/exportKey", headers=A, body={"format": "pkcs8", "key": key})
+    check("exportKey is not offered", s == 400 and e.get("error") == "NotSupportedError", e)
+    return admin, reader
+
+
+def bearer_wrong_aud():
+    _, _, j = call("GET", "/issue?user=admin&aud=someone-else", host="127.0.0.1", port=IDP)
+    return j["access_token"]
+
+
+async def recv_json(ws, timeout=3):
+    return json.loads(await asyncio.wait_for(ws.recv(), timeout))
+
+
+async def until(ws, pred, timeout=5):
+    deadline = asyncio.get_event_loop().time() + timeout
+    while True:
+        m = await recv_json(ws, max(0.1, deadline - asyncio.get_event_loop().time()))
+        if pred(m):
+            return m
+
+
+async def zenoh(admin, reader, cookie):
+    print("Zenoh over WebSocket, terminated and policed")
+    uri = f"wss://localhost:{PORT}/zenoh"
+    async with websockets.connect(uri, ssl=ctx(), extra_headers={"authorization": f"Bearer {admin}"}) as a, \
+               websockets.connect(uri, ssl=ctx("sensor-7")) as d, \
+               websockets.connect(uri, ssl=ctx(), extra_headers={"authorization": f"Bearer {reader}"}) as r:
+        await a.send(json.dumps({"op": "subscribe", "id": 1, "key": "devices/**"}))
+        check("an admin subscribes to devices/**", (await recv_json(a)).get("op") == "ok")
+        await asyncio.sleep(0.5)
+        await d.send(json.dumps({"op": "put", "id": 7, "key": "devices/sensor-7/temp", "value": "21.5"}))
+        check("a device puts on its own key", (await recv_json(d)).get("op") == "ok")
+        m = await until(a, lambda m: m.get("op") == "sample")
+        check("the sample reaches the admin through zenohd", m.get("key") == "devices/sensor-7/temp" and m.get("value") == "21.5", m)
+        await d.send(json.dumps({"op": "put", "id": 8, "key": "devices/sensor-8/temp", "value": "0"}))
+        m = await recv_json(d)
+        check("a device cannot put on another's key", m.get("error") == "forbidden", m)
+        await d.send(json.dumps({"op": "subscribe", "id": 9, "key": "devices/sensor-7/**"}))
+        m = await recv_json(d)
+        check("nor subscribe wider than its grant", m.get("error") == "forbidden", m)
+        await a.send(json.dumps({"op": "put", "id": 2, "key": "@/router/x", "value": "x"}))
+        m = await recv_json(a)
+        check("the deny on @/** wins over the admin's grant", m.get("error") == "forbidden", m)
+        await r.send(json.dumps({"op": "subscribe", "id": 1, "key": "public/**"}))
+        check("a reader subscribes to public/**", (await recv_json(r)).get("op") == "ok")
+    try:
+        async with websockets.connect(uri, ssl=ctx(), extra_headers={"cookie": cookie}):
+            check("a cookie WebSocket without our Origin is refused", False, "connected")
+    except websockets.exceptions.InvalidStatusCode as e:
+        check("a cookie WebSocket without our Origin is refused", e.status_code == 403, e.status_code)
+    async with websockets.connect(uri, ssl=ctx(), extra_headers={"cookie": cookie}, origin=ORIGIN) as c:
+        await c.send(json.dumps({"op": "subscribe", "id": 1, "key": "public/**"}))
+        check("with our Origin it opens", (await recv_json(c)).get("op") == "ok")
+
+
+async def ros(admin, reader):
+    print("rosbridge over WebSocket, terminated and policed")
+    uri = f"wss://localhost:{PORT}/ros"
+    async with websockets.connect(uri, ssl=ctx(), extra_headers={"authorization": f"Bearer {admin}"}) as a, \
+               websockets.connect(uri, ssl=ctx(), extra_headers={"authorization": f"Bearer {reader}"}) as r:
+        await r.send(json.dumps({"op": "subscribe", "topic": "/chatter", "type": "std_msgs/String"}))
+        await asyncio.sleep(0.3)
+        await a.send(json.dumps({"op": "publish", "topic": "/chatter", "msg": {"data": "hello"}}))
+        m = await recv_json(r)
+        check("an admin's publish reaches a subscribed reader", m.get("op") == "publish" and m["msg"]["data"] == "hello", m)
+        await r.send(json.dumps({"op": "publish", "id": "p1", "topic": "/chatter", "msg": {"data": "nope"}}))
+        m = await recv_json(r)
+        check("a reader may not publish", m.get("op") == "status" and m.get("level") == "error" and m.get("id") == "p1", m)
+        await r.send(json.dumps({"op": "call_service", "id": "c1", "service": "/reset", "args": {}}))
+        m = await recv_json(r)
+        check("nor call a service", m.get("op") == "status" and m.get("level") == "error", m)
+        await a.send(json.dumps({"op": "call_service", "id": "c2", "service": "/add_two_ints", "args": {"a": 1, "b": 2}}))
+        m = await recv_json(a)
+        check("an admin's service call is answered", m.get("op") == "service_response" and m.get("id") == "c2", m)
+        await a.send(json.dumps({"op": "fragment", "id": "f", "data": "{}", "num": 0, "total": 1}))
+        m = await recv_json(a)
+        check("fragments are refused (they hide operations)", m.get("op") == "status" and "fragment" in m.get("msg", ""), m)
+    await asyncio.sleep(0.2)
+    with open(f"{D}/rosbridge.log") as f:
+        seen = [json.loads(l) for l in f]
+    leaked = [m for m in seen if m.get("op") in ("fragment", "call_service") and m.get("service") == "/reset"
+              or (m.get("op") == "publish" and m.get("msg", {}).get("data") == "nope") or m.get("op") == "fragment"]
+    check("nothing refused reached rosbridge", not leaked, leaked)
+
+
+def audit(admin):
+    s, _, j = call("GET", "/api/admin/audit?limit=500", headers={"authorization": f"Bearer {admin}"})
+    denies = [e for e in j.get("entries", []) if not e["allowed"]]
+    check("the audit trail holds the refusals", s == 200 and len(denies) >= 6 and j.get("denied", 0) >= 6, j.get("denied"))
+
+
+async def main():
+    device_api()
+    cookie = browser_login()
+    admin, reader = bearer_and_keys()
+    await zenoh(admin, reader, cookie)
+    await ros(admin, reader)
+    audit(admin)
+    print(f"\n{'FAILED: ' + ', '.join(failures) if failures else 'all checks passed'}")
+    sys.exit(1 if failures else 0)
+
+
+asyncio.run(main())

@@ -1,0 +1,175 @@
+//! The shared state, the error answer, and who a request is from.
+
+use crate::config::Config;
+use crate::devices::Db;
+use crate::identity::{Device, Principal};
+use crate::keys::KeyStore;
+use crate::oidc::{Oidc, SESSION_COOKIE};
+use crate::policy::{Action, Audit, Policy};
+use axum::extract::FromRequestParts;
+use axum::http::{header, request::Parts, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::json;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+pub struct App {
+    pub cfg: Config,
+    pub policy: Policy,
+    pub audit: Audit,
+    pub oidc: Option<Oidc>,
+    pub keys: Arc<KeyStore>,
+    pub db: Db,
+    /// Set once the background connect to zenohd succeeds.
+    pub zenoh: std::sync::OnceLock<zenoh::Session>,
+    pub stats: Stats,
+}
+
+pub type AppState = Arc<App>;
+
+#[derive(Default)]
+pub struct Stats {
+    pub zenoh_open: AtomicU64,
+    pub ros_open: AtomicU64,
+    pub zenoh_dropped: AtomicU64,
+}
+
+impl Stats {
+    pub fn up(c: &AtomicU64) {
+        c.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn down(c: &AtomicU64) {
+        c.fetch_sub(1, Ordering::Relaxed);
+    }
+    pub fn get(c: &AtomicU64) -> u64 {
+        c.load(Ordering::Relaxed)
+    }
+}
+
+/// What the TLS layer learned about a connection, put on each request.
+#[derive(Clone, Debug)]
+pub struct ConnInfo {
+    pub peer: SocketAddr,
+    pub device: Option<Device>,
+}
+
+#[derive(Debug)]
+pub enum ApiError {
+    Unauthenticated,
+    Forbidden(String),
+    BadRequest(String),
+    NotFound(String),
+    Unavailable(String),
+    Internal(String),
+    /// A SubtleCrypto-style failure: DOMException name and message.
+    Dom(StatusCode, &'static str, String),
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, name, msg) = match self {
+            ApiError::Unauthenticated => (StatusCode::UNAUTHORIZED, "unauthenticated", "sign in, or present a device certificate".into()),
+            ApiError::Forbidden(m) => (StatusCode::FORBIDDEN, "forbidden", m),
+            ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, "bad_request", m),
+            ApiError::NotFound(m) => (StatusCode::NOT_FOUND, "not_found", m),
+            ApiError::Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable", m),
+            ApiError::Internal(m) => {
+                tracing::error!("{m}");
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal", "internal error (see the server log)".into())
+            }
+            ApiError::Dom(s, name, m) => (s, name, m),
+        };
+        let mut r = (status, Json(json!({"error": name, "message": msg}))).into_response();
+        if status == StatusCode::UNAUTHORIZED {
+            r.headers_mut().insert(header::WWW_AUTHENTICATE, header::HeaderValue::from_static("Bearer"));
+        }
+        r
+    }
+}
+
+impl App {
+    /// The policy's decision, recorded; an error when it is no.
+    pub fn check(&self, p: &Principal, a: Action, resource: &str) -> Result<(), ApiError> {
+        if matches!(p, Principal::Anonymous) && !self.policy.allows(p, a, resource) {
+            self.audit.record(p, a, resource, false);
+            return Err(ApiError::Unauthenticated);
+        }
+        let ok = self.policy.allows(p, a, resource);
+        self.audit.record(p, a, resource, ok);
+        if ok {
+            Ok(())
+        } else {
+            Err(ApiError::Forbidden(format!("{} may not {a:?} {resource}", p.label())))
+        }
+    }
+
+    pub fn role(&self, p: &Principal, role: &str) -> Result<(), ApiError> {
+        self.check(p, Action::Role, role)
+    }
+
+    /// The scheme://host[:port] browsers send as Origin.
+    fn origin(&self) -> Option<String> {
+        self.cfg.public_url.as_ref().map(|u| u.origin().ascii_serialization())
+    }
+}
+
+pub fn session_cookie(parts: &Parts) -> Option<String> {
+    parts.headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).find_map(|c| {
+        c.split(';').find_map(|kv| {
+            let (k, v) = kv.trim().split_once('=')?;
+            (k == SESSION_COOKIE && !v.is_empty()).then(|| v.to_string())
+        })
+    })
+}
+
+fn is_ws_upgrade(parts: &Parts) -> bool {
+    parts
+        .headers
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+}
+
+impl FromRequestParts<AppState> for Principal {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, app: &AppState) -> Result<Self, ApiError> {
+        // 1. A verified client certificate on this connection.
+        if let Some(d) = parts.extensions.get::<ConnInfo>().and_then(|c| c.device.clone()) {
+            return Ok(Principal::Device(d));
+        }
+        let Some(oidc) = &app.oidc else { return Ok(Principal::Anonymous) };
+        // 2. A bearer token.
+        if let Some(auth) = parts.headers.get(header::AUTHORIZATION) {
+            let auth = auth.to_str().map_err(|_| ApiError::Unauthenticated)?;
+            let token = auth
+                .strip_prefix("Bearer ")
+                .or_else(|| auth.strip_prefix("bearer "))
+                .ok_or(ApiError::Unauthenticated)?;
+            return match oidc.bearer(token.trim()).await {
+                Ok(u) => Ok(Principal::User(u)),
+                Err(e) => {
+                    tracing::info!("bearer token refused: {e}");
+                    Err(ApiError::Unauthenticated)
+                }
+            };
+        }
+        // 3. A browser session, which must come from our own pages for
+        //    anything that changes state and for WebSocket upgrades.
+        if let Some(id) = session_cookie(parts) {
+            if let Some(u) = oidc.session(&id) {
+                let origin = parts.headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+                let ours = app.origin();
+                let must = !matches!(parts.method, Method::GET | Method::HEAD) || is_ws_upgrade(parts);
+                let matches = origin.is_some() && origin.map(str::to_string) == ours;
+                if !matches && (must || origin.is_some()) {
+                    return Err(ApiError::Forbidden("cross-origin request with a session cookie".into()));
+                }
+                return Ok(Principal::User(u));
+            }
+        }
+        Ok(Principal::Anonymous)
+    }
+}

@@ -57,3 +57,5 @@ venv.bak/
 secure_devices.db
 letsencrypt
 *.sw[po]
+# Rust
+/target/

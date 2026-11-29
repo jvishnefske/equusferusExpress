@@ -1,0 +1,330 @@
+//! equus-express: one TLS port for devices and people.
+//!
+//! * Devices present a client certificate (mTLS); people sign in with
+//!   OpenID Connect or send a bearer token, on the same port.
+//! * `/api/...` the device API and its admin reads; `/admin` the admin page.
+//! * `/zenoh` and `/ros` WebSockets, terminated here and checked operation
+//!   by operation, then carried to zenohd and rosbridge.
+//! * `/api/subtle/...` a SubtleCrypto-shaped API over keys in a PKCS#11
+//!   token (middleware's SecureChip), CSRs included, no key export.
+//!
+//! Every access goes through the policy (EQUUS_POLICY), and every decision
+//! is in the audit trail. Settings: src/config.rs.
+
+mod admin;
+mod app;
+mod config;
+mod devices;
+mod identity;
+mod keys;
+mod oidc;
+mod policy;
+mod ros_ws;
+mod subtle;
+mod tls;
+mod ws;
+mod zenoh_ws;
+
+use app::{App, AppState, Stats};
+use axum::extract::DefaultBodyLimit;
+use axum::routing::{get, post};
+use axum::Router;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+fn router(app: AppState) -> Router {
+    Router::new()
+        .route("/", get(admin::root))
+        .route("/health", get(admin::health))
+        // device API (mTLS)
+        .route("/api/register", post(devices::register))
+        .route("/api/device/info", get(devices::info))
+        .route("/api/telemetry", post(devices::telemetry))
+        .route("/api/device/status", post(devices::status))
+        .route("/api/device/{id}/config", get(devices::config))
+        // admin
+        .route("/admin", get(admin::page))
+        .route("/static/{name}", get(admin::asset))
+        .route("/api/admin/devices", get(devices::admin_devices))
+        .route("/api/admin/telemetry/{id}", get(devices::admin_telemetry))
+        .route("/api/admin/status", get(admin::status))
+        .route("/api/admin/audit", get(admin::audit))
+        // keys
+        .route("/api/subtle/keys", get(subtle::list))
+        .route("/api/subtle/generateKey", post(subtle::generate_key))
+        .route("/api/subtle/sign", post(subtle::sign))
+        .route("/api/subtle/verify", post(subtle::verify))
+        .route("/api/subtle/digest", post(subtle::digest))
+        .route("/api/subtle/csr", post(subtle::csr))
+        .route("/api/subtle/{method}", post(subtle::unsupported).get(subtle::unsupported))
+        // sign-in
+        .route("/auth/login", get(admin::login))
+        .route("/auth/callback", get(admin::callback))
+        .route("/auth/logout", get(admin::logout).post(admin::logout))
+        .route("/auth/me", get(admin::me))
+        // terminated WebSockets
+        .route("/zenoh", get(zenoh_ws::handler))
+        .route("/ros", get(ros_ws::handler))
+        .layer(DefaultBodyLimit::max(1 << 20))
+        .layer(axum::middleware::map_response(admin::security_headers))
+        .with_state(app)
+}
+
+/// Connects to zenohd in the background, retrying, so the server comes up
+/// (and serves everything else) while zenohd is down.
+fn connect_zenoh(app: AppState) {
+    if app.cfg.zenoh_connect.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        let endpoints = serde_json::to_string(&app.cfg.zenoh_connect).unwrap();
+        let mut delay = Duration::from_secs(1);
+        loop {
+            let mut c = zenoh::Config::default();
+            let set = c
+                .insert_json5("mode", r#""client""#)
+                .and_then(|_| c.insert_json5("connect/endpoints", &endpoints))
+                .and_then(|_| c.insert_json5("scouting/multicast/enabled", "false"));
+            if let Err(e) = set {
+                tracing::error!("zenoh config: {e}");
+                return;
+            }
+            match zenoh::open(c).await {
+                Ok(s) => {
+                    tracing::info!("connected to zenohd at {endpoints}");
+                    let _ = app.zenoh.set(s);
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!("zenohd {endpoints}: {e}; retrying in {}s", delay.as_secs());
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(30));
+                }
+            }
+        }
+    });
+}
+
+async fn start() -> Result<(), String> {
+    let cfg = config::Config::from_env()?;
+    let policy_text = std::fs::read_to_string(&cfg.policy).map_err(|e| format!("{}: {e}", cfg.policy.display()))?;
+    let policy = policy::Policy::parse(&policy_text).map_err(|e| format!("{}: {e}", cfg.policy.display()))?;
+    let tls = tls::server_config(&cfg.tls_cert, &cfg.tls_key, cfg.client_ca.as_deref())?;
+    let db = devices::Db::open(&cfg.db)?;
+
+    let p11 = cfg.pkcs11.clone();
+    let chip = tokio::task::spawn_blocking(move || keys::Pkcs11Chip::open(&p11.module, p11.token.as_deref(), &p11.pin))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("PKCS#11 ({}): {e}", cfg.pkcs11.module.display()))?;
+    let token = chip.token.clone();
+    let keys = keys::KeyStore::new(Box::new(chip), token.clone());
+
+    let oidc = match (&cfg.oidc, &cfg.public_url) {
+        (Some(o), Some(public)) => Some(oidc::Oidc::discover(o.clone(), public).await?),
+        _ => None,
+    };
+    let listener = tokio::net::TcpListener::bind(cfg.listen).await.map_err(|e| format!("{}: {e}", cfg.listen))?;
+    tracing::info!(
+        listen = %cfg.listen,
+        token = %token,
+        mtls = cfg.client_ca.is_some(),
+        oidc = oidc.as_ref().map(|o| o.discovery.issuer.as_str()).unwrap_or("off"),
+        "equus-express up"
+    );
+    let app: AppState = Arc::new(App {
+        cfg,
+        policy,
+        audit: policy::Audit::new(1000),
+        oidc,
+        keys,
+        db,
+        zenoh: OnceLock::new(),
+        stats: Stats::default(),
+    });
+    connect_zenoh(app.clone());
+    tls::serve(listener, tls, router(app.clone()), app).await;
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,zenoh=warn,zenoh_transport=warn".into()),
+        )
+        .init();
+    match start().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            tracing::error!("{e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::ConnInfo;
+    use crate::identity::Device;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt;
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    const POLICY: &str = r#"
+        [[grant]]
+        who = ["device:sensor-*"]
+        roles = ["device"]
+
+        [[grant]]
+        who = ["device:keybot"]
+        roles = ["keys-admin"]
+        key_sign = ["slot-1"]
+    "#;
+
+    fn app() -> AppState {
+        let cfg = config::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            public_url: None,
+            tls_cert: "/dev/null".into(),
+            tls_key: "/dev/null".into(),
+            client_ca: None,
+            oidc: None,
+            policy: "/dev/null".into(),
+            db: ":memory:".into(),
+            zenoh_connect: vec![],
+            rosbridge: None,
+            pkcs11: config::Pkcs11Config { module: "/dev/null".into(), token: None, pin: String::new() },
+        };
+        Arc::new(App {
+            cfg,
+            policy: policy::Policy::parse(POLICY).unwrap(),
+            audit: policy::Audit::new(100),
+            oidc: None,
+            keys: keys::KeyStore::new(Box::new(keys::fake::FakeChip::default()), "fake".into()),
+            db: devices::Db::memory(),
+            zenoh: OnceLock::new(),
+            stats: Stats::default(),
+        })
+    }
+
+    fn dev(id: &str) -> Option<Device> {
+        Some(Device { id: id.into(), subject: format!("CN={id}"), fingerprint: "ab".repeat(32), sans: vec![], spki_der: vec![0x30, 0] })
+    }
+
+    async fn call(app: &AppState, who: Option<Device>, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(path);
+        if body.is_some() {
+            req = req.header("content-type", "application/json");
+        }
+        let mut req = req.body(body.map(|b| Body::from(b.to_string())).unwrap_or_default()).unwrap();
+        req.extensions_mut().insert(ConnInfo { peer: "10.0.0.9:5000".parse().unwrap(), device: who });
+        let r = router(app.clone()).oneshot(req).await.unwrap();
+        let status = r.status();
+        let bytes = r.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn a_device_registers_reports_and_reads_only_its_own() {
+        let a = app();
+        let s7 = || dev("sensor-7");
+        let (st, _) = call(&a, s7(), "POST", "/api/register", Some(json!({"device_id": "sensor-7", "public_key": "x"}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = call(&a, s7(), "POST", "/api/telemetry", Some(json!({"device_id": "sensor-7", "timestamp": "t1", "data": {"temp": 21.5}}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = call(&a, s7(), "POST", "/api/device/status", Some(json!({"device_id": "sensor-7", "status": "busy", "timestamp": "t2"}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, info) = call(&a, s7(), "GET", "/api/device/info", None).await;
+        assert_eq!((st, info["status"].as_str(), info["ip_address"].as_str()), (StatusCode::OK, Some("busy"), Some("10.0.0.9")));
+        let (st, cfg) = call(&a, s7(), "GET", "/api/device/sensor-7/config", None).await;
+        assert_eq!((st, cfg["config"]["telemetry_interval"].as_i64()), (StatusCode::OK, Some(60)));
+
+        // Claiming another device, in the body or the path, is refused.
+        let (st, _) = call(&a, s7(), "POST", "/api/telemetry", Some(json!({"device_id": "sensor-8", "timestamp": "t", "data": {}}))).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _) = call(&a, s7(), "GET", "/api/device/sensor-8/config", None).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        // No certificate, no device API; a device the policy does not name either.
+        assert_eq!(call(&a, None, "GET", "/api/device/info", None).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(call(&a, dev("camera-1"), "GET", "/api/device/info", None).await.0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn admin_reads_need_the_admin_role() {
+        let a = app();
+        assert_eq!(call(&a, None, "GET", "/api/admin/devices", None).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(call(&a, dev("sensor-7"), "GET", "/api/admin/devices", None).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&a, dev("sensor-7"), "GET", "/admin", None).await.0, StatusCode::FORBIDDEN);
+        let (_, audit) = call(&a, None, "GET", "/api/admin/audit", None).await;
+        assert_eq!(audit["error"], "unauthenticated");
+        let (entries, _, denied) = a.audit.snapshot(10);
+        assert!(denied >= 3 && entries.iter().all(|e| !e.allowed));
+    }
+
+    #[tokio::test]
+    async fn the_subtle_api_signs_in_the_token_and_never_exports() {
+        let a = app();
+        let bot = || dev("keybot");
+        let ecdsa = json!({"name": "ECDSA", "hash": "SHA-256"});
+
+        let (st, e) = call(&a, bot(), "POST", "/api/subtle/generateKey",
+            Some(json!({"algorithm": {"name": "ECDSA", "namedCurve": "P-256"}, "extractable": true, "keyUsages": ["sign"]}))).await;
+        assert_eq!((st, e["error"].as_str()), (StatusCode::BAD_REQUEST, Some("NotSupportedError")));
+        let (st, e) = call(&a, bot(), "POST", "/api/subtle/generateKey",
+            Some(json!({"algorithm": {"name": "RSASSA-PKCS1-v1_5"}, "extractable": false, "keyUsages": ["sign"]}))).await;
+        assert_eq!((st, e["error"].as_str()), (StatusCode::BAD_REQUEST, Some("NotSupportedError")));
+
+        let (st, pair) = call(&a, bot(), "POST", "/api/subtle/generateKey",
+            Some(json!({"algorithm": {"name": "ECDSA", "namedCurve": "P-256"}, "extractable": false, "keyUsages": ["sign", "verify"]}))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(pair["privateKey"]["id"], "slot-1");
+        assert_eq!(pair["privateKey"]["extractable"], false);
+        assert_eq!(pair["publicKey"]["jwk"]["crv"], "P-256");
+
+        let data = "aGVsbG8"; // "hello"
+        let (st, s) = call(&a, bot(), "POST", "/api/subtle/sign", Some(json!({"algorithm": ecdsa, "key": "slot-1", "data": data}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let sig = s["signature"].as_str().unwrap().to_string();
+        assert_eq!(subtle::b64(&sig).unwrap().len(), 64, "raw r||s as WebCrypto returns");
+        let (_, v) = call(&a, bot(), "POST", "/api/subtle/verify", Some(json!({"algorithm": ecdsa, "key": "slot-1.pub", "signature": sig, "data": data}))).await;
+        assert_eq!(v["valid"], true);
+        let (_, v) = call(&a, bot(), "POST", "/api/subtle/verify", Some(json!({"algorithm": ecdsa, "key": "slot-1", "signature": sig, "data": "aGVsbG9v"}))).await;
+        assert_eq!(v["valid"], false);
+
+        let (st, csr) = call(&a, bot(), "POST", "/api/subtle/csr",
+            Some(json!({"key": "slot-1", "subject": {"commonName": "keybot"}, "subjectAltNames": {"dns": ["keybot.local"]}}))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(csr["pem"].as_str().unwrap().contains("BEGIN CERTIFICATE REQUEST"));
+
+        // A second key the policy does not let the bot sign with.
+        call(&a, bot(), "POST", "/api/subtle/generateKey",
+            Some(json!({"algorithm": {"name": "ECDSA", "namedCurve": "P-256"}, "extractable": false, "keyUsages": ["sign"]}))).await;
+        let (st, _) = call(&a, bot(), "POST", "/api/subtle/sign", Some(json!({"algorithm": ecdsa, "key": "slot-2", "data": data}))).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        for m in ["exportKey", "wrapKey", "importKey", "deriveBits"] {
+            let (st, e) = call(&a, bot(), "POST", &format!("/api/subtle/{m}"), Some(json!({}))).await;
+            assert_eq!((st, e["error"].as_str()), (StatusCode::BAD_REQUEST, Some("NotSupportedError")), "{m}");
+        }
+        // A device with no key role sees no keys.
+        assert_eq!(call(&a, dev("sensor-7"), "GET", "/api/subtle/keys", None).await.0, StatusCode::FORBIDDEN);
+        let (_, list) = call(&a, bot(), "GET", "/api/subtle/keys", None).await;
+        assert_eq!(list["keys"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn every_answer_carries_the_security_headers() {
+        let mut req = Request::builder().uri("/health").body(Body::empty()).unwrap();
+        req.extensions_mut().insert(ConnInfo { peer: "127.0.0.1:1".parse().unwrap(), device: None });
+        let r = router(app()).oneshot(req).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let csp = r.headers().get("content-security-policy").unwrap().to_str().unwrap();
+        assert!(csp.contains("script-src 'self'") && csp.contains("frame-ancestors 'none'"));
+        assert!(r.headers().contains_key("strict-transport-security"));
+    }
+}

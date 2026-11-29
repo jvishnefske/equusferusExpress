@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Equus Express · admin</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/admin.css">
+<script type="module" src="/static/admin.js"></script>
+</head>
+<body>
+<header>
+  <h1>Equus Express</h1>
+  <span id="who" class="muted"></span>
+  <a href="/auth/logout" class="right">Sign out</a>
+</header>
+<nav>
+  <button data-tab="status" class="on">Status</button>
+  <button data-tab="devices">Devices</button>
+  <button data-tab="keys">Keys</button>
+  <button data-tab="audit">Audit</button>
+</nav>
+<main>
+  <section id="status">
+    <dl id="status-list" class="grid"></dl>
+  </section>
+
+  <section id="devices" hidden>
+    <table><thead><tr><th>Device</th><th>Status</th><th>Last seen</th><th>Address</th><th>Certificate</th></tr></thead>
+    <tbody id="device-rows"></tbody></table>
+    <h2 id="telemetry-title" hidden>Telemetry</h2>
+    <pre id="telemetry"></pre>
+  </section>
+
+  <section id="keys" hidden>
+    <p class="muted">Keys live in the token <b id="token"></b> and never leave it. Public halves are shown; there is no export.</p>
+    <button id="generate">Generate ECDSA P-256 key</button>
+    <p id="key-msg" class="muted"></p>
+    <table><thead><tr><th>Key</th><th>Public key (JWK)</th><th></th></tr></thead><tbody id="key-rows"></tbody></table>
+    <form id="csr-form" hidden>
+      <h2>Certificate request for <span id="csr-key"></span></h2>
+      <label>Common name <input name="commonName" required></label>
+      <label>Organization <input name="organization"></label>
+      <label>DNS names (comma-separated) <input name="dns"></label>
+      <label>URIs (comma-separated) <input name="uri"></label>
+      <button type="submit">Make CSR</button>
+      <pre id="csr-out"></pre>
+    </form>
+  </section>
+
+  <section id="audit" hidden>
+    <p class="muted" id="audit-totals"></p>
+    <table><thead><tr><th>Time</th><th>Who</th><th>Action</th><th>Resource</th><th>Decision</th></tr></thead>
+    <tbody id="audit-rows"></tbody></table>
+  </section>
+  <p id="error" class="error" hidden></p>
+</main>
+</body>
+</html>
