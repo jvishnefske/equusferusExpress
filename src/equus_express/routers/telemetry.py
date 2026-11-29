@@ -1,11 +1,8 @@
-from fastapi import FastAPI, HTTPException, Depends, Request
+from fastapi import HTTPException, Depends, Request, APIRouter
 from fastapi.responses import HTMLResponse, FileResponse
 from fastapi.security import HTTPBearer
-from fastapi.staticfiles import StaticFiles
-from fastapi.templating import Jinja2Templates
-import uvicorn
-import ssl
-import os
+from pathlib import Path # New import for Path
+import os  # Keep for os.getenv
 import sqlite3
 import json
 from datetime import datetime, timezone
@@ -14,112 +11,14 @@ import logging
 from pydantic import BaseModel
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
-import socket
-from contextlib import asynccontextmanager, ExitStack  # Added ExitStack
-import importlib.resources as pkg_resources  # New import for importlib.resources
-import tempfile  # New import for temporary directory creation
-import shutil  # New import for copying files
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Get the directory of the current file (server.py)
-current_file_dir = os.path.dirname(os.path.abspath(__file__))
 
-# Navigate up to the project root directory.
-# From 'src/equus_express', go up two levels:
-# '../' (to 'src/')
-# '../' (to 'project_root/')
-PROJECT_ROOT_DIR = os.path.abspath(os.path.join(current_file_dir, "..", ".."))
-
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    """
-    Handles startup and shutdown events for the application.
-    Initializes the database on startup and sets up static file serving.
-    """
-    logger.info("Application starting up...")
-    init_secure_db()
-
-    # Use ExitStack to manage the lifecycle of temporary resources (e.g., extracted static files)
-    # This ensures cleanup on application shutdown.
-    app.state.temp_resource_manager = ExitStack()
-
-    try:
-        # Handle static files: they are now located INSIDE the 'equus_express' package.
-        # We need to provide a file system path to StaticFiles.
-        # If the package is zipped, importlib.resources.files will return a Traversable object
-        # that doesn't point to a direct filesystem path. In this case, we extract to a temp dir.
-
-        # Create a temporary directory that will persist during the app's lifetime
-        # and will be cleaned up by ExitStack on shutdown.
-        temp_static_dir = app.state.temp_resource_manager.enter_context(
-            tempfile.TemporaryDirectory()
-        )
-        app.state.static_path = (
-            temp_static_dir  # Default to temp dir for mounted path
-        )
-
-        # Get the Traversable object for the 'static' directory within the 'equus_express' package
-        source_static_dir_resource = pkg_resources.files(
-            "equus_express"
-        ).joinpath("static")
-
-        # Check if the resource directly points to a directory on the filesystem (e.g., in development mode)
-        if source_static_dir_resource.is_dir():
-            # If it's a real directory, just use its path directly
-            app.state.static_path = str(source_static_dir_resource)
-            logger.info(
-                f"Mounted static files directly from package directory: {app.state.static_path}"
-            )
-        else:
-            # Uncovered: Static files from package need extraction (e.g., when zipped)
-            logger.info(
-                f"Extracting static files from package to temporary directory: {temp_static_dir}"
-            )
-            # Iterate over the contents of the 'static' resource directory and copy them
-            # to the temporary directory.
-            for item in source_static_dir_resource.iterdir():
-                with pkg_resources.as_file(item) as item_path_on_disk:
-                    # item_path_on_disk is a concrete path to the extracted file
-                    shutil.copy(
-                        item_path_on_disk,
-                        os.path.join(temp_static_dir, item.name),
-                    )
-            logger.info(f"Static files extracted to {app.state.static_path}")
-
-    except Exception as e:
-        # Uncovered: General exception during static file setup
-        logger.error(f"Failed to set up static files during startup: {e}")
-        # Re-raise the exception to prevent the application from starting without static files
-        raise RuntimeError(f"Failed to initialize static file serving: {e}")
-
-    # Mount the static directory using the path determined in the lifespan function
-    app.mount(
-        "/static",
-        StaticFiles(
-            directory=app.state.static_path
-        ),  # Use the dynamically determined path
-        name="static",
-    )
-
-    yield  # This is where your application starts running and serves requests
-
-    logger.info("Application shutting down...")
-    app.state.temp_resource_manager.close()  # This will clean up the temporary directory
-    logger.info("Temporary resources cleaned up.")
-
-
-app = FastAPI(title="Secure IoT API Server", lifespan=lifespan)
 security = HTTPBearer()
-
-# Initialize Jinja2Templates (templates directory remains at the project root)
-templates = Jinja2Templates(
-    directory=os.path.join(PROJECT_ROOT_DIR, "templates")
-)
-
+router = APIRouter()
 
 # Data models
 class TelemetryData(BaseModel):
@@ -346,10 +245,14 @@ def register_or_update_device(
 
         conn.commit()
         conn.close()
-        logger.info(f"Device {repr(device_id)} registered/updated with public key.")
+        logger.info(
+            f"Device {repr(device_id)} registered/updated with public key."
+        )
 
     except sqlite3.Error as e:  # Catch specific database errors
-        logger.error(f"Failed to register/update device {repr(device_id)}: {e}")
+        logger.error(
+            f"Failed to register/update device {repr(device_id)}: {e}"
+        )
         raise HTTPException(
             status_code=500, detail=f"Database error during registration: {e}"
         )
@@ -359,12 +262,12 @@ def register_or_update_device(
         )
 
 
-@app.get("/")
+@router.get("/api")
 async def root(request: Request):
-    return templates.TemplateResponse("index.html", {"request": request})
+    return request.app.state.templates.TemplateResponse("index.html", {"request": request})
 
 
-@app.get("/health")
+@router.get("/health")
 async def health_check():
     """Health check endpoint"""
     return {
@@ -373,30 +276,46 @@ async def health_check():
     }
 
 
-@app.get("/favicon.ico", include_in_schema=False)
-async def favicon():
+@router.get("/favicon.ico", include_in_schema=False)
+async def favicon(request: Request):
     """
     Serves the favicon.ico directly from the package's static resources.
     This is for browsers that automatically look for /favicon.ico at the root.
     """
     try:
-        # Locate favicon.ico within the 'static' folder inside the 'equus_express' package
-        favicon_resource_path = pkg_resources.files("equus_express").joinpath(
-            "static", "favicon.ico"
-        )
+        # The static files are already mounted at /static, so FastAPI will serve it from there.
+        # This endpoint is just a redirect to ensure browsers find it at the root.
+        # We can directly return a FileResponse pointing to the expected mounted path.
+        # However, to avoid hardcoding the path derived from the mounted dir, it's better
+        # to rely on the static files functionality. A simple redirect is more appropriate
+        # if favicon.ico is explicitly requested at root for a browser.
+        # A more robust way is to just let StaticFiles handle it, by making sure the favicon
+        # is placed at the root of the mounted static directory.
+        # Since it's already in 'static', just ensuring the mount point is correct handles it.
+        # This endpoint can technically just serve the specific file from the mounted path.
+        # For simplicity, given static is mounted to `/static`, a browser requesting `/favicon.ico`
+        # would typically not hit this endpoint if it's placed within the root of the mounted static path.
+        # If it's expected to be served from the top level, we explicitly fetch it.
 
-        # Use pkg_resources.as_file() context manager to get a temporary filesystem path
-        # to the resource, which can then be passed to FileResponse.
-        with pkg_resources.as_file(
-            favicon_resource_path
-        ) as favicon_path_on_disk:
-            return FileResponse(str(favicon_path_on_disk))
+        try:
+            # Access the path used for static files from app.state
+            static_base_path = Path(request.app.state.static_path)
+            favicon_path = static_base_path / "favicon.ico"
+
+            if not favicon_path.exists():
+                raise HTTPException(status_code=404, detail="Favicon not found")
+
+            return FileResponse(str(favicon_path))
+        except (AttributeError, KeyError) as e:
+            # Catch if app.state.static_path is not yet set or accessible
+            logger.error(f"Static path not initialized for favicon: {e}", exc_info=True)
+            raise HTTPException(status_code=500, detail="Server resources not fully initialized for favicon")
     except Exception as e:
-        logger.error(f"Failed to serve favicon.ico: {e}")
-        raise HTTPException(status_code=404, detail="Favicon not found")
+        logger.error(f"Failed to serve favicon.ico: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Internal server error serving favicon")
 
 
-@app.get("/dashboard", response_class=HTMLResponse)
+@router.get("/dashboard", response_class=HTMLResponse)
 async def dashboard():
     """Simple dashboard to display device telemetry."""
     html_content = """
@@ -411,14 +330,14 @@ async def dashboard():
             <h1>Equus Express Device Dashboard</h1>
             <div id="devices-container">Loading devices...</div>
         </div>
-        <script src="/static/app.js"></script>
+        <script src="/static/router.js"></script>
     </body>
     </html>
     """
     return HTMLResponse(content=html_content)
 
 
-@app.post("/api/register")
+@router.post("/api/register")
 async def register_device(
     registration_data: PublicKeyRegistration, request: Request
 ):
@@ -446,13 +365,15 @@ async def register_device(
             "message": "Device registered successfully.",
         }
     except Exception as e:
-        logger.error(f"Error during device registration for {repr(device_id)}: {e}")
+        logger.error(
+            f"Error during device registration for {repr(device_id)}: {e}"
+        )
         raise HTTPException(
             status_code=500, detail=f"Failed to register device: {e}"
         )
 
 
-@app.get("/api/device/info")
+@router.get("/api/device/info")
 async def get_device_info(
     request: Request, device_id: str = Depends(get_authenticated_device_id)
 ):
@@ -497,7 +418,7 @@ async def get_device_info(
         )
 
 
-@app.post("/api/telemetry")
+@router.post("/api/telemetry")
 async def receive_telemetry(
     telemetry: TelemetryData,
     request: Request,
@@ -553,7 +474,7 @@ async def receive_telemetry(
         )
 
 
-@app.post("/api/device/status")
+@router.post("/api/device/status")
 async def update_device_status(
     status_update: StatusUpdate,
     request: Request,
@@ -607,7 +528,9 @@ async def update_device_status(
         conn.commit()
         conn.close()
 
-        logger.info(f"Status update from {repr(device_id)}: {status_update.status}")
+        logger.info(
+            f"Status update from {repr(device_id)}: {status_update.status}"
+        )
         return {"status": "success", "message": "Status updated"}
 
     except Exception as e:
@@ -616,7 +539,7 @@ async def update_device_status(
         raise HTTPException(status_code=500, detail="Failed to update status")
 
 
-@app.get("/api/device/{device_id}/config")
+@router.get("/api/device/{device_id}/config")
 async def get_device_config(
     device_id: str,
     request: Request,
@@ -668,7 +591,7 @@ async def get_device_config(
         )
 
 
-@app.get("/api/admin/devices")
+@router.get("/api/admin/devices")
 async def list_devices():
     """List all devices (admin endpoint)"""
     try:
@@ -704,7 +627,7 @@ async def list_devices():
         raise HTTPException(status_code=500, detail="Failed to list devices")
 
 
-@app.get("/api/admin/telemetry/{device_id}")
+@router.get("/api/admin/telemetry/{device_id}")
 async def get_device_telemetry(device_id: str, limit: int = 100):
     """Get telemetry data for a specific device (admin endpoint)"""
     try:
@@ -743,12 +666,3 @@ async def get_device_telemetry(device_id: str, limit: int = 100):
         )
 
 
-if __name__ == "__main__":
-    # The server is intended to run behind a proxy like Traefik that handles SSL/TLS.
-    # Therefore, we run on HTTP.
-    uvicorn.run(
-        app,
-        host="0.0.0.0",
-        port=8000,  # Changed to a standard HTTP port
-        log_level="info",
-    )
