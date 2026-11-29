@@ -59,6 +59,8 @@ deployment.
 | `EQUUS_LISTEN` | `0.0.0.0:8443` | the one port |
 | `EQUUS_TLS_CERT`, `EQUUS_TLS_KEY` | required | the server's certificate chain and key (PEM) |
 | `EQUUS_CLIENT_CA` | off | the CA bundle device certificates chain to; without it no certificate is asked for |
+| `EQUUS_PROXY_CA` | off | a TLS-terminating proxy that forwards device certificates (below): the CA its own client certificate chains to |
+| `EQUUS_PROXY_NAMES` | — | that certificate's common name(s), comma-separated; required with `EQUUS_PROXY_CA` |
 | `EQUUS_POLICY` | required | the policy (TOML), below |
 | `EQUUS_PKCS11_MODULE` | required | the token's PKCS#11 module, e.g. `/usr/lib/x86_64-linux-gnu/pkcs11/libtpm2_pkcs11.so` |
 | `EQUUS_PKCS11_TOKEN` | the only one | the token's label |
@@ -212,10 +214,75 @@ docker compose up -d      # equus-express on :443 and an internal zenohd; see do
 CA (`device-ca.crt`), `policy.toml` and `pkcs11.pin`; `.env` holds the
 `EQUUS_PUBLIC_URL` and `EQUUS_OIDC_*` settings and `EQUUS_PKCS11_MODULE`.
 For a TPM, pass `/dev/tpmrm0` through (commented in the compose file); the
-image carries tpm2-pkcs11 and SoftHSM. The server terminates TLS itself: put
-nothing in front of it that terminates TLS (that would hide the devices'
-certificates). Behind Traefik, use a TCP router with TLS passthrough
-(`HostSNI(...)`, `tls.passthrough=true`).
+image carries tpm2-pkcs11 and SoftHSM.
+
+### Behind Traefik
+
+Either way keeps mTLS.
+
+**TLS passthrough.** Traefik routes by name and leaves TLS to equus-express,
+which then owns its certificate:
+
+```yaml
+labels:
+  - traefik.tcp.routers.equus.rule=HostSNI(`equus.example`)
+  - traefik.tcp.routers.equus.tls.passthrough=true
+  - traefik.tcp.services.equus.loadbalancer.server.port=8443
+```
+
+**Traefik terminates TLS and forwards the device certificate**
+(`passTLSClientCert`). Traefik verifies device certificates against the
+device CA, and connects to equus-express with a client certificate of its
+own, from a separate CA. Only on that connection does equus-express read
+`X-Forwarded-Tls-Client-Cert`, and it verifies the forwarded certificate
+against `EQUUS_CLIENT_CA` exactly as a direct one. On any other connection
+the header is ignored, so it cannot be forged into an identity.
+
+```yaml
+# Traefik dynamic configuration
+tls:
+  options:
+    default:
+      clientAuth:
+        caFiles: [/certs/device-ca.crt]        # the same CA as EQUUS_CLIENT_CA
+        clientAuthType: VerifyClientCertIfGiven  # browsers come without one
+http:
+  routers:
+    equus:
+      rule: Host(`equus.example`)
+      tls: {certResolver: letsencrypt}
+      middlewares: [device-cert]
+      service: equus
+  middlewares:
+    device-cert:
+      passTLSClientCert: {pem: true}
+  services:
+    equus:
+      loadBalancer:
+        serversTransport: equus
+        servers: [{url: "https://equus:8443"}]
+  serversTransports:
+    equus:
+      serverName: equus                        # in equus-express's certificate
+      rootCAs: [/certs/equus-server-ca.crt]
+      certificates:
+        - {certFile: /certs/traefik.crt, keyFile: /certs/traefik.key}   # from EQUUS_PROXY_CA, CN in EQUUS_PROXY_NAMES
+```
+
+```sh
+EQUUS_CLIENT_CA=/run/equus/device-ca.crt
+EQUUS_PROXY_CA=/run/equus/proxy-ca.crt   # Traefik's client certificate's CA; keep it apart from the device CA
+EQUUS_PROXY_NAMES=traefik
+```
+
+With this, Traefik is trusted to have checked that each device holds its
+key: equus-express sees only the certificate, which is public. Two things
+keep that sound. Traefik removes any `X-Forwarded-Tls-Client-Cert` a client
+sends before adding its own (the end-to-end run checks it), and equus-express
+listens only where Traefik can reach it, or at least refuses the header from
+anyone but Traefik's certificate. The device's address is the last
+`X-Forwarded-For` entry, the one Traefik adds. Do not use a TLS-terminating
+proxy without this setup: equus-express would see every device as anonymous.
 
 ## Build and test
 
@@ -228,7 +295,9 @@ tests/e2e/run.sh          # one live port: SoftHSM, zenohd, a rosbridge stand-in
 `EQUUS_TEST_PKCS11_MODULE`, `EQUUS_TEST_PKCS11_TOKEN` and
 `EQUUS_TEST_PKCS11_PIN` name one (CI does, with SoftHSM). The end-to-end run
 needs openssl, SoftHSM, Python with `websockets` and `cryptography`, and
-`zenohd` (`ZENOHD=...`). It signs in through the test provider, uses the
+`zenohd` (`ZENOHD=...`); with `traefik` (`TRAEFIK=...`) it also runs the
+devices through Traefik forwarding their certificates, and checks that a
+forged header gets nowhere. It signs in through the test provider, uses the
 device certificate and bearer tokens, drives the key API (and checks the CSR
 with openssl), and checks that the Zenoh and ROS policies let through what
 they grant and nothing else.

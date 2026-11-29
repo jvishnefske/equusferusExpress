@@ -9,7 +9,7 @@ import json
 import os
 import ssl
 import sys
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import websockets
 import websockets.exceptions
@@ -55,8 +55,8 @@ def ctx(cert=None):
 
 
 def call(method, path, c=None, body=None, headers=None, host="localhost", port=PORT):
-    conn = (http.client.HTTPSConnection(host, port, context=c or ctx(), timeout=10) if port == PORT
-            else http.client.HTTPConnection(host, port, timeout=10))
+    conn = (http.client.HTTPConnection(host, port, timeout=10) if port == IDP
+            else http.client.HTTPSConnection(host, port, context=c or ctx(), timeout=10))
     h = dict(headers or {})
     data = None
     if body is not None:
@@ -276,6 +276,45 @@ async def ros(admin, reader):
     check("nothing refused reached rosbridge", not leaked, leaked)
 
 
+def traefik_header(path):
+    """A certificate file as Traefik's passTLSClientCert forwards it."""
+    with open(path) as f:
+        b64 = "".join(line for line in f.read().splitlines() if not line.startswith("-----"))
+    return quote(b64, safe="")
+
+
+async def through_traefik(admin):
+    if "E2E_TRAEFIK_PORT" not in os.environ:
+        return
+    tp = int(os.environ["E2E_TRAEFIK_PORT"])
+    print("devices through Traefik (TLS terminated there, certificate forwarded)")
+    dev = ctx("sensor-7")
+    s, _, _ = call("POST", "/api/register", dev, {"device_id": "sensor-7"}, port=tp)
+    check("a device registers through Traefik", s == 200, s)
+    s, _, j = call("GET", "/api/device/info", dev, port=tp)
+    check("and is the device its forwarded certificate names", s == 200 and j.get("device_id") == "sensor-7", j)
+    check("recorded at its own address, not Traefik's", isinstance(j, dict) and j.get("ip_address") == "127.0.0.1", j)
+    forged = traefik_header(f"{D}/sensor-7.crt")
+    s, _, _ = call("GET", "/api/device/info", headers={"x-forwarded-tls-client-cert": forged}, port=tp)
+    check("a forged header through Traefik, without the key, is refused", s == 401, s)
+    s, _, _ = call("GET", "/api/device/info", headers={"x-forwarded-tls-client-cert": forged})
+    check("a forged header straight to the server is ignored", s == 401, s)
+    try:
+        call("GET", "/health", ctx("rogue"), port=tp)
+        check("Traefik refuses a certificate from another CA", False, "connected")
+    except (ssl.SSLError, ConnectionError, OSError):
+        check("Traefik refuses a certificate from another CA", True)
+    s, _, j = call("GET", "/api/admin/status", headers={"authorization": f"Bearer {admin}"}, port=tp)
+    check("people still sign in through Traefik (bearer)", s == 200 and "admin@example.org" in j.get("principal", ""), j)
+    async with ws_connect(f"wss://localhost:{tp}/zenoh", dev) as d:
+        await d.send(json.dumps({"op": "put", "id": 1, "key": "devices/sensor-7/via-traefik", "value": "1"}))
+        m = await recv_json(d)
+        check("the Zenoh WebSocket works through Traefik as the device", m.get("op") == "ok", m)
+        await d.send(json.dumps({"op": "put", "id": 2, "key": "devices/sensor-8/x", "value": "1"}))
+        m = await recv_json(d)
+        check("with the device's policy", m.get("error") == "forbidden", m)
+
+
 def audit(admin):
     s, _, j = call("GET", "/api/admin/audit?limit=500", headers={"authorization": f"Bearer {admin}"})
     denies = [e for e in j.get("entries", []) if not e["allowed"]]
@@ -288,6 +327,7 @@ async def main():
     admin, reader = bearer_and_keys()
     await zenoh(admin, reader, cookie)
     await ros(admin, reader)
+    await through_traefik(admin)
     audit(admin)
     print(f"\n{'FAILED: ' + ', '.join(failures) if failures else 'all checks passed'}")
     sys.exit(1 if failures else 0)

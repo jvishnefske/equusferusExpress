@@ -24,6 +24,9 @@ jobs:
         sudo curl -fsSL -o /usr/local/bin/zenohd \
           https://github.com/jvishnefske/middleware/releases/download/main-latest/zenohd-x86_64-linux-musl
         sudo chmod +x /usr/local/bin/zenohd
+        # traefik, for the passTLSClientCert checks.
+        curl -fsSL https://github.com/traefik/traefik/releases/download/v3.7.13/traefik_v3.7.13_linux_amd64.tar.gz \
+          | sudo tar -xz -C /usr/local/bin traefik
     - name: Clippy
       run: cargo clippy --locked --all-targets -- -D warnings
     - name: Unit tests (with a SoftHSM token)
@@ -34,7 +37,7 @@ jobs:
         softhsm2-util --init-token --free --label ci --so-pin 5678 --pin 1234
         EQUUS_TEST_PKCS11_MODULE=/usr/lib/softhsm/libsofthsm2.so EQUUS_TEST_PKCS11_TOKEN=ci EQUUS_TEST_PKCS11_PIN=1234 \
           cargo test --locked
-    - name: End to end (one port, SoftHSM, zenohd, rosbridge stand-in, test OIDC provider)
+    - name: End to end (one port, SoftHSM, zenohd, Traefik, rosbridge stand-in, test OIDC provider)
       run: tests/e2e/run.sh
 
   client:
