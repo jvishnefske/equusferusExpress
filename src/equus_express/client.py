@@ -49,14 +49,22 @@ class SecureAPIClient:
         base_url: str,
         device_id: str = None,
         key_dir: str = DEFAULT_KEY_DIR,
+        cert_file: str = None,
+        key_file: str = None,
+        ca_file: str = None,
     ):
         """
         Initialize the secure API client with public key management.
 
         Args:
-            base_url: Base URL of the API server (e.g., HTTP for Traefik proxy)
-            device_id: Device identifier
+            base_url: Base URL of the API server (https://..., the server's one port)
+            device_id: Device identifier; must equal the certificate's common name
             key_dir: Directory to store generated private/public keys
+            cert_file, key_file: the device's client certificate and key (PEM) for
+                mutual TLS; default EQUUS_CLIENT_CERT / EQUUS_CLIENT_KEY. The server
+                knows a device only by its certificate.
+            ca_file: the CA bundle the server's certificate chains to; default
+                EQUUS_CA, else the system store.
         """
         self.base_url = base_url.rstrip("/")
         self.device_id = device_id or socket.gethostname()
@@ -72,14 +80,18 @@ class SecureAPIClient:
             logger.error(f"Error during key loading or generation: {e}")
             raise RuntimeError(f"Failed to initialize client keys: {e}") from e
 
-        # Create httpx client
+        cert_file = cert_file or os.environ.get("EQUUS_CLIENT_CERT")
+        key_file = key_file or os.environ.get("EQUUS_CLIENT_KEY")
+        ca_file = ca_file or os.environ.get("EQUUS_CA")
+
+        # Create httpx client; the client certificate is the device's identity.
         self.client = httpx.Client(
             base_url=self.base_url,
-            verify=True,
-            headers={  # Set default headers, including device ID for identification
+            verify=ca_file or True,
+            cert=(cert_file, key_file) if cert_file else None,
+            headers={
                 "User-Agent": f"SecureClient/{self.device_id}",
                 "Content-Type": "application/json",
-                "X-Device-Id": self.device_id,  # Temporarily pass device_id in header for simplified auth
             },
         )
 
@@ -266,7 +278,7 @@ class SecureAPIClient:
             )
 
             # Test an endpoint that relies on registered device_id (e.g., get_device_info)
-            # The server now relies on X-Device-Id header for initial simplified auth.
+            # The server knows this device by its client certificate.
             try:
                 device_info = self.get_device_info()
                 logger.info(f"Device info: {device_info}")
@@ -540,16 +552,16 @@ def main():
         print(
             "Usage: python3 secure_client.py <secure_server_url> [device_id]"
         )
-        print("Example: python3 secure_client.py https://secure-server:8443")
+        print("Example: EQUUS_CLIENT_CERT=dev.crt EQUUS_CLIENT_KEY=dev.key "
+              "python3 secure_client.py https://secure-server:8443")
         sys.exit(1)  # Uncovered: Exit on missing arguments. Moved this to prevent IndexError.
 
     server_url = sys.argv[1]
     device_id = sys.argv[2] if len(sys.argv) > 2 else None
 
     try:
-        # Create client
-        # The base_url should now be HTTP, as Traefik handles HTTPS.
-        # Example: http://secure-server:8000
+        # The server terminates TLS itself and knows the device by its
+        # client certificate (EQUUS_CLIENT_CERT / EQUUS_CLIENT_KEY).
         client = SecureAPIClient(base_url=server_url, device_id=device_id)
 
         # Create device agent
@@ -587,3 +599,7 @@ def main():
             f"An unexpected error occurred in the main client process: {e}"
         )
         sys.exit(1) # Uncovered: Exit on unexpected main error
+
+
+if __name__ == "__main__":
+    main()
