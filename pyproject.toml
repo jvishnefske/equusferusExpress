@@ -18,3 +18,13 @@ dependencies = [
 
 [tool.setuptools.packages.find]
 where = ["src"] # Specify that packages are found under the 'src' directory
+
+[dependency-groups]
+# The CI tools; `uv sync --locked` installs them with the runtime
+# dependencies at the versions and hashes in uv.lock.
+dev = [
+    "coverage",
+    "flake8",
+    "pytest",
+    "pytest-cov",
+]

@@ -14,6 +14,7 @@ import os
 import time
 from datetime import datetime, timezone
 import socket
+from urllib.parse import urlsplit, urlunsplit
 
 from cryptography.hazmat.primitives import serialization, hashes
 from cryptography.hazmat.primitives.asymmetric import rsa, padding
@@ -543,6 +544,34 @@ class DeviceAgent:
             raise  # Re-raise for _collect_telemetry to catch and report
 
 
+def validate_server_url(url: str) -> str:
+    """Return the server's base URL rebuilt from checked parts.
+
+    The device agent talks only to an equus-express server over TLS, so the
+    URL given on the command line must be https://host[:port][/path] with no
+    credentials, query or fragment. Anything else is refused rather than
+    passed to the HTTP client.
+    """
+    try:
+        parts = urlsplit(url.strip())
+        port = parts.port  # raises ValueError for a malformed port
+    except ValueError as e:
+        raise ValueError(f"invalid server URL {url!r}: {e}") from e
+    if parts.scheme != "https":
+        raise ValueError(f"server URL must use https: {url!r}")
+    host = parts.hostname
+    if not host or any(c in host for c in "@/\\?#"):
+        raise ValueError(f"server URL has no valid host: {url!r}")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("server URL must not carry credentials")
+    if parts.query or parts.fragment:
+        raise ValueError("server URL must not have a query or fragment")
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    return urlunsplit(("https", netloc, parts.path.rstrip("/"), "", ""))
+
+
 def main():
     """Main function for running the secure client"""
     import sys # Moved import sys here
@@ -556,7 +585,11 @@ def main():
               "python3 secure_client.py https://secure-server:8443")
         sys.exit(1)  # Uncovered: Exit on missing arguments. Moved this to prevent IndexError.
 
-    server_url = sys.argv[1]
+    try:
+        server_url = validate_server_url(sys.argv[1])
+    except ValueError as e:
+        print(f"Error: {e}")
+        sys.exit(1)
     device_id = sys.argv[2] if len(sys.argv) > 2 else None
 
     try:

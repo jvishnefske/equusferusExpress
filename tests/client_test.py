@@ -918,3 +918,36 @@ def test_main_unexpected_error(caplog, _patch_sys_argv):
     assert excinfo.value.code == 1
     # Check that the log message containing the unexpected error is present
     assert "An unexpected error occurred in the main client process: Unexpected client error" in caplog.text
+
+
+@pytest.mark.parametrize("url, expected", [
+    ("https://mock-server", "https://mock-server"),
+    ("https://Equus.example:8443/", "https://equus.example:8443"),
+    ("https://[::1]:8443/api", "https://[::1]:8443/api"),
+])
+def test_validate_server_url_accepts_https(url, expected):
+    from equus_express.client import validate_server_url
+    assert validate_server_url(url) == expected
+
+
+@pytest.mark.parametrize("url", [
+    "http://equus.example",
+    "file:///etc/passwd",
+    "https://",
+    "https://user:pw@equus.example",
+    "https://equus.example/?next=http://evil",
+    "https://equus.example/#frag",
+    "https://equus.example:notaport",
+])
+def test_validate_server_url_rejects(url):
+    from equus_express.client import validate_server_url
+    with pytest.raises(ValueError):
+        validate_server_url(url)
+
+
+def test_main_rejects_bad_server_url(capsys, _patch_sys_argv):
+    with patch.object(sys, 'argv', ["secure_client.py", "http://equus.example"]):
+        with pytest.raises(SystemExit) as excinfo:
+            from equus_express.client import main; main()
+    assert excinfo.value.code == 1
+    assert "must use https" in capsys.readouterr().out

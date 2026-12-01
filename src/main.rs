@@ -107,7 +107,7 @@ fn connect_zenoh(app: AppState) {
 
 async fn start() -> Result<(), String> {
     let cfg = config::Config::from_env()?;
-    let policy_text = std::fs::read_to_string(&cfg.policy).map_err(|e| format!("{}: {e}", cfg.policy.display()))?;
+    let policy_text = tokio::fs::read_to_string(&cfg.policy).await.map_err(|e| format!("{}: {e}", cfg.policy.display()))?;
     let policy = policy::Policy::parse(&policy_text).map_err(|e| format!("{}: {e}", cfg.policy.display()))?;
     let (tls, trust) = tls::server_config(
         &cfg.tls_cert,
