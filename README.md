@@ -204,6 +204,9 @@ EQUUS_CLIENT_CERT=sensor-7.crt EQUUS_CLIENT_KEY=sensor-7.key EQUUS_CA=ca.crt \
   python -m equus_express.client https://equus.example:8443 sensor-7
 ```
 
+The server URL must be `https://host[:port][/path]`; the agent refuses any
+other scheme, credentials in the URL, a query or a fragment.
+
 ## Run it
 
 Every push to `main` publishes the image, built by the flake, to
