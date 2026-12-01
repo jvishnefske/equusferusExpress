@@ -33,3 +33,4 @@ ros_subscribe = ["chatter"]
 who = ["*"]
 zenoh_put = ["@/**", "secret/**"]
 zenoh_sub = ["@/**", "secret/**"]
+zenoh_get = ["@/**", "secret/**"]   # a read path the deny leaves out stays open

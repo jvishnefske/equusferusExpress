@@ -378,6 +378,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_foreign_page_cannot_use_a_browsers_client_certificate() {
+        let a = app();
+        let ws = [("connection", "upgrade"), ("upgrade", "websocket"), ("sec-websocket-version", "13"), ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")];
+        let mut req = Request::builder().method("POST").uri("/api/telemetry").header("origin", "https://evil.example")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"device_id": "sensor-7", "timestamp": "t", "data": {}}).to_string())).unwrap();
+        req.extensions_mut().insert(ConnInfo { peer: "10.0.0.9:5000".parse().unwrap(), device: dev("sensor-7"), proxy: None });
+        assert_eq!(router(a.clone()).oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN, "foreign POST");
+
+        let mut b = Request::builder().method("GET").uri("/zenoh").header("origin", "https://evil.example");
+        for (k, v) in ws {
+            b = b.header(k, v);
+        }
+        let mut req = b.body(Body::empty()).unwrap();
+        req.extensions_mut().insert(ConnInfo { peer: "10.0.0.9:5000".parse().unwrap(), device: dev("sensor-7"), proxy: None });
+        assert_eq!(router(a.clone()).oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN, "foreign WebSocket");
+
+        // Through the proxy, the forwarded certificate gets the same rule.
+        let fwd = tls::testpki::traefik_header(&[&DEVICES.leaf("sensor-7")]);
+        let hdr = [("x-forwarded-tls-client-cert", fwd.as_str()), ("origin", "https://evil.example")];
+        let (st, _) = proxied(&a, true, "POST", "/api/telemetry", &hdr, Some(json!({"device_id": "sensor-7", "timestamp": "t", "data": {}}))).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "foreign POST through the proxy");
+
+        // A device client (no Origin) is unaffected, and so is a foreign GET.
+        assert_eq!(call(&a, dev("sensor-7"), "POST", "/api/register", Some(json!({}))).await.0, StatusCode::OK);
+        let mut req = Request::builder().uri("/api/device/info").header("origin", "https://evil.example").body(Body::empty()).unwrap();
+        req.extensions_mut().insert(ConnInfo { peer: "10.0.0.9:5000".parse().unwrap(), device: dev("sensor-7"), proxy: None });
+        assert_eq!(router(a).oneshot(req).await.unwrap().status(), StatusCode::OK, "a read: the browser hides the answer anyway");
+    }
+
+    #[tokio::test]
     async fn every_answer_carries_the_security_headers() {
         let mut req = Request::builder().uri("/health").body(Body::empty()).unwrap();
         req.extensions_mut().insert(ConnInfo { peer: "127.0.0.1:1".parse().unwrap(), device: None, proxy: None });
