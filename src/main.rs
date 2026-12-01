@@ -118,7 +118,9 @@ async fn start() -> Result<(), String> {
     let db = devices::Db::open(&cfg.db)?;
 
     let p11 = cfg.pkcs11.clone();
-    let chip = tokio::task::spawn_blocking(move || keys::Pkcs11Chip::open(&p11.module, p11.token.as_deref(), &p11.pin))
+    let chip = tokio::task::spawn_blocking(move || {
+        keys::Pkcs11Chip::open(&p11.module, p11.token.as_deref(), &p11.pin, p11.so_pin.as_deref())
+    })
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("PKCS#11 ({}): {e}", cfg.pkcs11.module.display()))?;
@@ -207,7 +209,7 @@ mod tests {
             db: ":memory:".into(),
             zenoh_connect: vec![],
             rosbridge: None,
-            pkcs11: config::Pkcs11Config { module: "/dev/null".into(), token: None, pin: String::new() },
+            pkcs11: config::Pkcs11Config { module: "/dev/null".into(), token: None, pin: String::new(), so_pin: None },
         };
         Arc::new(App {
             cfg,

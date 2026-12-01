@@ -73,6 +73,11 @@ pub struct Pkcs11Config {
     pub token: Option<String>,
     /// EQUUS_PKCS11_PIN_FILE (preferred) or EQUUS_PKCS11_PIN.
     pub pin: String,
+    /// EQUUS_PKCS11_SO_PIN_FILE (preferred) or EQUUS_PKCS11_SO_PIN: when set,
+    /// a token labelled EQUUS_PKCS11_TOKEN that doesn't exist yet is
+    /// initialised in a free slot with this SO PIN and the user PIN above
+    /// (SoftHSM; a token that can't be initialised this way is unaffected).
+    pub so_pin: Option<String>,
 }
 
 fn var(k: &str) -> Option<String> {
@@ -129,6 +134,18 @@ impl Config {
             (None, Some(p)) => p,
             (None, None) => return Err("EQUUS_PKCS11_PIN_FILE (or EQUUS_PKCS11_PIN) is not set".into()),
         };
+        let so_pin = match (var("EQUUS_PKCS11_SO_PIN_FILE"), var("EQUUS_PKCS11_SO_PIN")) {
+            (Some(f), _) => Some(
+                std::fs::read_to_string(&f)
+                    .map_err(|e| format!("EQUUS_PKCS11_SO_PIN_FILE={f}: {e}"))?
+                    .trim_end_matches(['\r', '\n'])
+                    .to_string(),
+            ),
+            (None, so) => so,
+        };
+        if so_pin.is_some() && var("EQUUS_PKCS11_TOKEN").is_none() {
+            return Err("EQUUS_PKCS11_SO_PIN needs EQUUS_PKCS11_TOKEN (the label to initialise)".into());
+        }
         let rosbridge = match var("EQUUS_ROSBRIDGE_URL") {
             Some(s) => {
                 let u = url::Url::parse(&s).map_err(|e| format!("EQUUS_ROSBRIDGE_URL={s}: {e}"))?;
@@ -160,6 +177,7 @@ impl Config {
                 module: required("EQUUS_PKCS11_MODULE")?.into(),
                 token: var("EQUUS_PKCS11_TOKEN"),
                 pin,
+                so_pin,
             },
         })
     }
