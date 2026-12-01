@@ -602,6 +602,51 @@ def load_env_file(path: str, environ=os.environ) -> None:
             environ.setdefault(key, value)
 
 
+class SettingsError(Exception):
+    """A setting is missing or invalid; the message is for the operator."""
+
+
+def _load_env_files() -> None:
+    """EQUUS_ENV_FILE if set (it must exist), else the optional default."""
+    env_file = os.environ.get("EQUUS_ENV_FILE")
+    try:
+        if env_file:
+            load_env_file(env_file)
+            return
+        try:
+            load_env_file(DEFAULT_ENV_FILE)
+        except FileNotFoundError:
+            pass  # the default file is optional
+    except (OSError, ValueError) as e:
+        raise SettingsError(f"Error: env file: {e}") from e
+
+
+def load_settings(args):
+    """The server URL and device id, from the environment and env file.
+
+    ``args`` are the command-line arguments after the program name: at most
+    the device id. Raises SettingsError with a message for the operator.
+    """
+    _load_env_files()
+    if args and "://" in args[0]:
+        raise SettingsError(
+            "Error: the server URL is no longer an argument; set "
+            "EQUUS_SERVER_URL (in the environment or the env file).")
+    url = os.environ.get("EQUUS_SERVER_URL")
+    if not url:
+        raise SettingsError(
+            "Usage: EQUUS_SERVER_URL=https://server:8443 "
+            "python -m equus_express.client [device_id]\n"
+            f"   or put EQUUS_SERVER_URL=... in {DEFAULT_ENV_FILE} "
+            "(or the file EQUUS_ENV_FILE names).")
+    try:
+        server_url = validate_server_url(url)
+    except ValueError as e:
+        raise SettingsError(f"Error: {e}") from e
+    device_id = args[0] if args else os.environ.get("EQUUS_DEVICE_ID") or None
+    return server_url, device_id
+
+
 def main():
     """Main function for running the secure client.
 
@@ -616,38 +661,11 @@ def main():
     """
     import sys # Moved import sys here
 
-    env_file = os.environ.get("EQUUS_ENV_FILE")
     try:
-        if env_file:
-            load_env_file(env_file)
-        else:
-            try:
-                load_env_file(DEFAULT_ENV_FILE)
-            except FileNotFoundError:
-                pass  # the default file is optional
-    except (OSError, ValueError) as e:
-        print(f"Error: env file: {e}")
+        server_url, device_id = load_settings(sys.argv[1:])
+    except SettingsError as e:
+        print(e)
         sys.exit(1)
-
-    args = sys.argv[1:]
-    if args and "://" in args[0]:
-        print("Error: the server URL is no longer an argument; set "
-              "EQUUS_SERVER_URL (in the environment or the env file).")
-        sys.exit(1)
-    url = os.environ.get("EQUUS_SERVER_URL")
-    if not url:
-        print("Usage: EQUUS_SERVER_URL=https://server:8443 "
-              "python -m equus_express.client [device_id]")
-        print(f"   or put EQUUS_SERVER_URL=... in {DEFAULT_ENV_FILE} "
-              "(or the file EQUUS_ENV_FILE names).")
-        sys.exit(1)
-
-    try:
-        server_url = validate_server_url(url)
-    except ValueError as e:
-        print(f"Error: {e}")
-        sys.exit(1)
-    device_id = args[0] if args else os.environ.get("EQUUS_DEVICE_ID") or None
 
     try:
         # The server terminates TLS itself and knows the device by its
