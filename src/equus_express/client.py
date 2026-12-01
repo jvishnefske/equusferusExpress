@@ -548,7 +548,7 @@ def validate_server_url(url: str) -> str:
     """Return the server's base URL rebuilt from checked parts.
 
     The device agent talks only to an equus-express server over TLS, so the
-    URL given on the command line must be https://host[:port][/path] with no
+    configured URL (EQUUS_SERVER_URL) must be https://host[:port][/path] with no
     credentials, query or fragment. Anything else is refused rather than
     passed to the HTTP client.
     """
@@ -572,25 +572,100 @@ def validate_server_url(url: str) -> str:
     return urlunsplit(("https", netloc, parts.path.rstrip("/"), "", ""))
 
 
+#: The env file the device agent reads its settings from when
+#: EQUUS_ENV_FILE doesn't name one (skipped if it doesn't exist).
+DEFAULT_ENV_FILE = "/etc/equus-express/client.env"
+
+
+def load_env_file(path: str, environ=os.environ) -> None:
+    """Load EQUUS_* settings from a KEY=value file into ``environ``.
+
+    Blank lines and ``#`` comments are skipped, and a value may be quoted.
+    Only EQUUS_* keys are taken, and a key already set in the environment
+    wins, so a one-off override on the command line still works. A missing
+    file is an error only when it was named explicitly (EQUUS_ENV_FILE).
+    """
+    with open(path, encoding="utf-8") as f:
+        for n, raw in enumerate(f, 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[len("export "):].lstrip()
+            key, sep, value = line.partition("=")
+            key = key.strip()
+            if not sep or not key.startswith("EQUUS_") or not key.replace("_", "").isalnum():
+                raise ValueError(f"{path}:{n}: expected EQUUS_<NAME>=value")
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            environ.setdefault(key, value)
+
+
+class SettingsError(Exception):
+    """A setting is missing or invalid; the message is for the operator."""
+
+
+def _load_env_files() -> None:
+    """EQUUS_ENV_FILE if set (it must exist), else the optional default."""
+    env_file = os.environ.get("EQUUS_ENV_FILE")
+    try:
+        if env_file:
+            load_env_file(env_file)
+            return
+        try:
+            load_env_file(DEFAULT_ENV_FILE)
+        except FileNotFoundError:
+            pass  # the default file is optional
+    except (OSError, ValueError) as e:
+        raise SettingsError(f"Error: env file: {e}") from e
+
+
+def load_settings(args):
+    """The server URL and device id, from the environment and env file.
+
+    ``args`` are the command-line arguments after the program name: at most
+    the device id. Raises SettingsError with a message for the operator.
+    """
+    _load_env_files()
+    if args and "://" in args[0]:
+        raise SettingsError(
+            "Error: the server URL is no longer an argument; set "
+            "EQUUS_SERVER_URL (in the environment or the env file).")
+    url = os.environ.get("EQUUS_SERVER_URL")
+    if not url:
+        raise SettingsError(
+            "Usage: EQUUS_SERVER_URL=https://server:8443 "
+            "python -m equus_express.client [device_id]\n"
+            f"   or put EQUUS_SERVER_URL=... in {DEFAULT_ENV_FILE} "
+            "(or the file EQUUS_ENV_FILE names).")
+    try:
+        server_url = validate_server_url(url)
+    except ValueError as e:
+        raise SettingsError(f"Error: {e}") from e
+    device_id = args[0] if args else os.environ.get("EQUUS_DEVICE_ID") or None
+    return server_url, device_id
+
+
 def main():
-    """Main function for running the secure client"""
+    """Main function for running the secure client.
+
+    Settings come from the environment, optionally loaded from an env file
+    (EQUUS_ENV_FILE, else /etc/equus-express/client.env if present):
+
+        EQUUS_SERVER_URL   the server, https://host[:port][/path] (required)
+        EQUUS_DEVICE_ID    the device id (or the first argument)
+        EQUUS_CLIENT_CERT, EQUUS_CLIENT_KEY, EQUUS_CA   as SecureAPIClient
+
+    The server URL is not taken from the command line.
+    """
     import sys # Moved import sys here
 
-    if len(sys.argv) < 2:
-        # Uncovered: Not enough arguments for main
-        print(
-            "Usage: python3 secure_client.py <secure_server_url> [device_id]"
-        )
-        print("Example: EQUUS_CLIENT_CERT=dev.crt EQUUS_CLIENT_KEY=dev.key "
-              "python3 secure_client.py https://secure-server:8443")
-        sys.exit(1)  # Uncovered: Exit on missing arguments. Moved this to prevent IndexError.
-
     try:
-        server_url = validate_server_url(sys.argv[1])
-    except ValueError as e:
-        print(f"Error: {e}")
+        server_url, device_id = load_settings(sys.argv[1:])
+    except SettingsError as e:
+        print(e)
         sys.exit(1)
-    device_id = sys.argv[2] if len(sys.argv) > 2 else None
 
     try:
         # The server terminates TLS itself and knows the device by its
