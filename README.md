@@ -65,6 +65,7 @@ deployment.
 | `EQUUS_PKCS11_MODULE` | required | the token's PKCS#11 module, e.g. `/usr/lib/x86_64-linux-gnu/pkcs11/libtpm2_pkcs11.so` |
 | `EQUUS_PKCS11_TOKEN` | the only one | the token's label |
 | `EQUUS_PKCS11_PIN_FILE` (or `_PIN`) | required | the user PIN |
+| `EQUUS_PKCS11_SO_PIN_FILE` (or `_SO_PIN`) | off | with `EQUUS_PKCS11_TOKEN`: if no token has that label, initialise one in a free slot with this SO PIN and the user PIN (SoftHSM). An existing token is never re-initialised |
 | `EQUUS_PUBLIC_URL` | — | how browsers reach this server (`https://...`); the OIDC redirect URI is `<url>/auth/callback`, and cookie requests must come from its origin |
 | `EQUUS_OIDC_ISSUER` | off | the OpenID Connect issuer; everything else (endpoints, keys) comes from its discovery document |
 | `EQUUS_OIDC_CLIENT_ID`, `EQUUS_OIDC_CLIENT_SECRET` | — | the client registered with the issuer (the secret only for a confidential client; PKCE is used either way) |

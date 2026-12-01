@@ -60,14 +60,23 @@ pub struct Pkcs11Chip {
 }
 
 impl Pkcs11Chip {
-    pub fn open(module: &Path, token: Option<&str>, pin: &str) -> Result<Self, KeyError> {
+    /// Opens the token labelled `token` (or the only initialised one) and
+    /// logs in with `pin`. With `so_pin` (and a label), a token that doesn't
+    /// exist yet is first initialised in a free slot: SO PIN `so_pin`, user
+    /// PIN `pin`. An existing token is never re-initialised.
+    pub fn open(module: &Path, token: Option<&str>, pin: &str, so_pin: Option<&str>) -> Result<Self, KeyError> {
         let ctx = Pkcs11::new(module).map_err(|e| ck(&format!("loading {}", module.display()), e))?;
-        ctx.initialize(CInitializeArgs::OsThreads).map_err(|e| ck("C_Initialize", e))?;
-        let mut found = Vec::new();
-        for slot in ctx.get_slots_with_initialized_token().map_err(|e| ck("C_GetSlotList", e))? {
-            let label = ctx.get_token_info(slot).map_err(|e| ck("C_GetTokenInfo", e))?.label().to_string();
-            if token.is_none_or(|t| t == label) {
-                found.push((slot, label));
+        match ctx.initialize(CInitializeArgs::OsThreads) {
+            // Another context in this process already initialised the module.
+            Ok(()) | Err(CkError::Pkcs11(RvError::CryptokiAlreadyInitialized, _)) => {}
+            Err(e) => return Err(ck("C_Initialize", e)),
+        }
+        let mut found = Self::labelled(&ctx, token)?;
+        if found.is_empty() {
+            if let (Some(label), Some(so)) = (token, so_pin) {
+                Self::init_token(&ctx, label, so, pin)?;
+                // SoftHSM renumbers its slots after an init: look again.
+                found = Self::labelled(&ctx, token)?;
             }
         }
         let (slot, label) = match found.len() {
@@ -86,6 +95,38 @@ impl Pkcs11Chip {
             Err(e) => return Err(ck("C_Login", e)),
         }
         Ok(Pkcs11Chip { session, token: label })
+    }
+
+    /// The initialised tokens with label `token` (any, without one).
+    fn labelled(ctx: &Pkcs11, token: Option<&str>) -> Result<Vec<(cryptoki::slot::Slot, String)>, KeyError> {
+        let mut found = Vec::new();
+        for slot in ctx.get_slots_with_initialized_token().map_err(|e| ck("C_GetSlotList", e))? {
+            let label = ctx.get_token_info(slot).map_err(|e| ck("C_GetTokenInfo", e))?.label().to_string();
+            if token.is_none_or(|t| t == label) {
+                found.push((slot, label));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Initialises the first uninitialised token as `label` and sets its user PIN.
+    fn init_token(ctx: &Pkcs11, label: &str, so_pin: &str, pin: &str) -> Result<(), KeyError> {
+        let mut free = None;
+        for slot in ctx.get_slots_with_token().map_err(|e| ck("C_GetSlotList", e))? {
+            if !ctx.get_token_info(slot).map_err(|e| ck("C_GetTokenInfo", e))?.token_initialized() {
+                free = Some(slot);
+                break;
+            }
+        }
+        let slot = free
+            .ok_or_else(|| KeyError::Token(format!("no token labelled {label:?} and no free slot to initialise one")))?;
+        let so = AuthPin::new(so_pin.to_string());
+        ctx.init_token(slot, &so, label).map_err(|e| ck("C_InitToken", e))?;
+        let session = ctx.open_rw_session(slot).map_err(|e| ck("C_OpenSession", e))?;
+        session.login(UserType::So, Some(&so)).map_err(|e| ck("C_Login (SO)", e))?;
+        session.init_pin(&AuthPin::new(pin.to_string())).map_err(|e| ck("C_InitPIN", e))?;
+        session.logout().map_err(|e| ck("C_Logout", e))?;
+        Ok(())
     }
 
     fn label(slot: Slot) -> String {
@@ -347,6 +388,37 @@ mod tests {
         assert_eq!(KeyStore::generate_next(&mut c).unwrap(), 1);
     }
 
+    /// The PKCS#11 tests share one module in this process, and dropping a
+    /// context finalises the module for all of them: one at a time.
+    static PKCS11: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Against the same module (SoftHSM): with an SO PIN, a label that has
+    /// no token yet is initialised once, and opened again rather than
+    /// initialised a second time.
+    #[test]
+    fn pkcs11_token_is_initialised_once_with_an_so_pin() {
+        let Ok(module) = std::env::var("EQUUS_TEST_PKCS11_MODULE") else {
+            eprintln!("skipped: EQUUS_TEST_PKCS11_MODULE not set");
+            return;
+        };
+        let _one = PKCS11.lock().unwrap_or_else(|e| e.into_inner());
+        let module = Path::new(&module);
+        let label = format!("auto-{}", std::process::id());
+        let mut first = Pkcs11Chip::open(module, Some(&label), "4321", Some("8765")).unwrap();
+        assert_eq!(first.token, label);
+        let slot = KeyStore::generate_next(&mut first).unwrap();
+        drop(first);
+        // Again with the SO PIN: the same token, its key still there.
+        let mut again = Pkcs11Chip::open(module, Some(&label), "4321", Some("8765")).unwrap();
+        assert!(Chip::has_key(&mut again, slot).unwrap());
+        drop(again);
+        // Without the SO PIN the label opens too, and open refuses a label
+        // that more than one token carries: so there is exactly one.
+        Pkcs11Chip::open(module, Some(&label), "4321", None).expect("exactly one token labelled so");
+        // Without an SO PIN an unknown label is still an error.
+        assert!(Pkcs11Chip::open(module, Some("no-such-token"), "4321", None).is_err());
+    }
+
     /// Against a real PKCS#11 module (SoftHSM, say): set
     /// EQUUS_TEST_PKCS11_MODULE, _TOKEN and _PIN to an initialised token.
     #[test]
@@ -355,9 +427,10 @@ mod tests {
             eprintln!("skipped: EQUUS_TEST_PKCS11_MODULE not set");
             return;
         };
+        let _one = PKCS11.lock().unwrap_or_else(|e| e.into_inner());
         let token = std::env::var("EQUUS_TEST_PKCS11_TOKEN").ok();
         let pin = std::env::var("EQUUS_TEST_PKCS11_PIN").unwrap_or_else(|_| "1234".into());
-        let mut chip = Pkcs11Chip::open(Path::new(&module), token.as_deref(), &pin).unwrap();
+        let mut chip = Pkcs11Chip::open(Path::new(&module), token.as_deref(), &pin, None).unwrap();
         let slot = KeyStore::generate_next(&mut chip).unwrap();
         assert!(Chip::has_key(&mut chip, slot).unwrap());
         assert!(matches!(Chip::generate_key(&mut chip, slot), Err(KeyError::Exists(_))));
