@@ -388,6 +388,10 @@ mod tests {
         assert_eq!(KeyStore::generate_next(&mut c).unwrap(), 1);
     }
 
+    /// The PKCS#11 tests share one module in this process, and dropping a
+    /// context finalises the module for all of them: one at a time.
+    static PKCS11: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Against the same module (SoftHSM): with an SO PIN, a label that has
     /// no token yet is initialised once, and opened again rather than
     /// initialised a second time.
@@ -397,26 +401,20 @@ mod tests {
             eprintln!("skipped: EQUUS_TEST_PKCS11_MODULE not set");
             return;
         };
+        let _one = PKCS11.lock().unwrap_or_else(|e| e.into_inner());
         let module = Path::new(&module);
         let label = format!("auto-{}", std::process::id());
-        // The tokens labelled `label`, seen through a context of our own.
-        let count = || {
-            let ctx = Pkcs11::new(module).unwrap();
-            match ctx.initialize(CInitializeArgs::OsThreads) {
-                Ok(()) | Err(CkError::Pkcs11(RvError::CryptokiAlreadyInitialized, _)) => {}
-                Err(e) => panic!("C_Initialize: {e}"),
-            }
-            Pkcs11Chip::labelled(&ctx, Some(&label)).unwrap().len()
-        };
         let mut first = Pkcs11Chip::open(module, Some(&label), "4321", Some("8765")).unwrap();
         assert_eq!(first.token, label);
-        assert_eq!(count(), 1);
         let slot = KeyStore::generate_next(&mut first).unwrap();
         drop(first);
         // Again with the SO PIN: the same token, its key still there.
         let mut again = Pkcs11Chip::open(module, Some(&label), "4321", Some("8765")).unwrap();
-        assert_eq!(count(), 1, "a second token was initialised");
         assert!(Chip::has_key(&mut again, slot).unwrap());
+        drop(again);
+        // Without the SO PIN the label opens too, and open refuses a label
+        // that more than one token carries: so there is exactly one.
+        Pkcs11Chip::open(module, Some(&label), "4321", None).expect("exactly one token labelled so");
         // Without an SO PIN an unknown label is still an error.
         assert!(Pkcs11Chip::open(module, Some("no-such-token"), "4321", None).is_err());
     }
@@ -429,6 +427,7 @@ mod tests {
             eprintln!("skipped: EQUUS_TEST_PKCS11_MODULE not set");
             return;
         };
+        let _one = PKCS11.lock().unwrap_or_else(|e| e.into_inner());
         let token = std::env::var("EQUUS_TEST_PKCS11_TOKEN").ok();
         let pin = std::env::var("EQUUS_TEST_PKCS11_PIN").unwrap_or_else(|_| "1234".into());
         let mut chip = Pkcs11Chip::open(Path::new(&module), token.as_deref(), &pin, None).unwrap();
