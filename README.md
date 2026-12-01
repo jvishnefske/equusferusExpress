@@ -200,9 +200,22 @@ from the certificate's is refused. The admin reads
 The device agent:
 
 ```sh
+EQUUS_SERVER_URL=https://equus.example:8443 \
 EQUUS_CLIENT_CERT=sensor-7.crt EQUUS_CLIENT_KEY=sensor-7.key EQUUS_CA=ca.crt \
-  python -m equus_express.client https://equus.example:8443 sensor-7
+  python -m equus_express.client sensor-7
 ```
+
+Its settings are environment variables, which it also reads from an env file:
+`EQUUS_ENV_FILE`, else `/etc/equus-express/client.env` if that exists
+(`deploy/client.env.example`). The file holds `EQUUS_*=value` lines, and a
+variable already set in the environment wins over the file.
+
+| Variable | |
+|---|---|
+| `EQUUS_SERVER_URL` | the server, `https://host[:port][/path]` (required). Not taken from the command line. |
+| `EQUUS_DEVICE_ID` | the device id, if not given as the argument |
+| `EQUUS_CLIENT_CERT`, `EQUUS_CLIENT_KEY` | the device's certificate and key (mutual TLS) |
+| `EQUUS_CA` | the CA bundle for the server's certificate (default: the system store) |
 
 The server URL must be `https://host[:port][/path]`; the agent refuses any
 other scheme, credentials in the URL, a query or a fragment.

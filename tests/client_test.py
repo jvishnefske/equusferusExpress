@@ -865,9 +865,13 @@ def test_device_agent_collect_telemetry_ip_address_socket_error(mock_device_agen
 
 
 @pytest.fixture(autouse=True)
-def _patch_sys_argv(monkeypatch):
-    """Fixture to provide a clean sys.argv for each test."""
+def _patch_sys_argv(monkeypatch, tmp_path):
+    """Fixture to provide a clean sys.argv and a clean settings environment
+    (no EQUUS_* variables, no default env file) for each test."""
     original_argv = sys.argv
+    for k in ("EQUUS_ENV_FILE", "EQUUS_SERVER_URL", "EQUUS_DEVICE_ID"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr("equus_express.client.DEFAULT_ENV_FILE", str(tmp_path / "absent.env"))
     yield
     sys.argv = original_argv # Ensure sys.argv is restored after test
 
@@ -880,15 +884,16 @@ def test_main_no_arguments(monkeypatch, capsys, _patch_sys_argv):
         from equus_express.client import main; main()
     assert excinfo.value.code == 1
     captured = capsys.readouterr()
-    assert "Usage: python3 secure_client.py <secure_server_url> [device_id]" in captured.out
+    assert "Usage: EQUUS_SERVER_URL=https://server:8443" in captured.out
 
 
-def test_main_agent_start_failure(mock_device_agent_dependencies, caplog, _patch_sys_argv):
+def test_main_agent_start_failure(mock_device_agent_dependencies, caplog, _patch_sys_argv, monkeypatch):
     """Test main function exits if device agent fails to start."""
     mock_client = mock_device_agent_dependencies["mock_client_instance"]
     mock_client.test_connection.return_value = False  # Force agent.start() to fail
 
-    with patch.object(sys, 'argv', ["secure_client.py", TEST_BASE_URL, TEST_DEVICE_ID]):
+    monkeypatch.setenv("EQUUS_SERVER_URL", TEST_BASE_URL)
+    with patch.object(sys, 'argv', ["secure_client.py", TEST_DEVICE_ID]):
         with caplog.at_level(logging.ERROR):
             with pytest.raises(SystemExit) as excinfo:
                 from equus_express.client import main; main()
@@ -896,10 +901,11 @@ def test_main_agent_start_failure(mock_device_agent_dependencies, caplog, _patch
     assert "Failed to start device agent" in caplog.text
 
 
-def test_main_client_init_critical_error(mock_crypto, mock_httpx_client, tmp_key_dir, caplog, _patch_sys_argv):
+def test_main_client_init_critical_error(mock_crypto, mock_httpx_client, tmp_key_dir, caplog, _patch_sys_argv, monkeypatch):
     """Test main function exits on critical client initialization error."""
     mock_crypto["mock_os_makedirs"].side_effect = OSError("Critical init error")  # Simulate error during key setup
-    with patch.object(sys, 'argv', ["secure_client.py", TEST_BASE_URL, TEST_DEVICE_ID]):
+    monkeypatch.setenv("EQUUS_SERVER_URL", TEST_BASE_URL)
+    with patch.object(sys, 'argv', ["secure_client.py", TEST_DEVICE_ID]):
         with caplog.at_level(logging.ERROR):
             with pytest.raises(SystemExit) as excinfo:
                 from equus_express.client import main; main()
@@ -907,11 +913,12 @@ def test_main_client_init_critical_error(mock_crypto, mock_httpx_client, tmp_key
     assert "A critical client error occurred: Failed to initialize client keys: Critical init error" in caplog.text
 
 
-def test_main_unexpected_error(caplog, _patch_sys_argv):
+def test_main_unexpected_error(caplog, _patch_sys_argv, monkeypatch):
     """Test main function handles unexpected general exceptions."""
     # Mock SecureAPIClient constructor to raise an unexpected error
+    monkeypatch.setenv("EQUUS_SERVER_URL", TEST_BASE_URL)
     with patch("equus_express.client.SecureAPIClient", side_effect=Exception("Unexpected client error")):
-        with patch.object(sys, 'argv', ["secure_client.py", TEST_BASE_URL, TEST_DEVICE_ID]):
+        with patch.object(sys, 'argv', ["secure_client.py", TEST_DEVICE_ID]):
             with caplog.at_level(logging.ERROR):
                 with pytest.raises(SystemExit) as excinfo:
                     from equus_express.client import main; main()
@@ -945,9 +952,63 @@ def test_validate_server_url_rejects(url):
         validate_server_url(url)
 
 
-def test_main_rejects_bad_server_url(capsys, _patch_sys_argv):
-    with patch.object(sys, 'argv', ["secure_client.py", "http://equus.example"]):
+def test_main_rejects_bad_server_url(capsys, _patch_sys_argv, monkeypatch):
+    monkeypatch.setenv("EQUUS_SERVER_URL", "http://equus.example")
+    with patch.object(sys, 'argv', ["secure_client.py"]):
         with pytest.raises(SystemExit) as excinfo:
             from equus_express.client import main; main()
     assert excinfo.value.code == 1
     assert "must use https" in capsys.readouterr().out
+
+
+def test_main_refuses_server_url_argument(capsys, _patch_sys_argv):
+    """The URL comes only from EQUUS_SERVER_URL; the old first argument is refused."""
+    with patch.object(sys, 'argv', ["secure_client.py", "https://equus.example", TEST_DEVICE_ID]):
+        with pytest.raises(SystemExit) as excinfo:
+            from equus_express.client import main; main()
+    assert excinfo.value.code == 1
+    assert "set EQUUS_SERVER_URL" in capsys.readouterr().out
+
+
+def test_main_reads_settings_from_env_file(tmp_path, monkeypatch, _patch_sys_argv):
+    env = tmp_path / "client.env"
+    env.write_text(
+        "# equus-express device agent\n"
+        "EQUUS_SERVER_URL=https://Equus.example:8443/\n"
+        "export EQUUS_DEVICE_ID='sensor-7'\n"
+    )
+    monkeypatch.setenv("EQUUS_ENV_FILE", str(env))
+    with patch("equus_express.client.SecureAPIClient") as MockClient, \
+         patch("equus_express.client.DeviceAgent") as MockAgent, \
+         patch.object(sys, 'argv', ["secure_client.py"]):
+        MockAgent.return_value.start.return_value = True
+        MockAgent.return_value.run_telemetry_loop.side_effect = KeyboardInterrupt
+        from equus_express.client import main; main()
+    MockClient.assert_called_once_with(base_url="https://equus.example:8443", device_id="sensor-7")
+
+
+def test_env_file_does_not_override_the_environment(tmp_path):
+    from equus_express.client import load_env_file
+    env = tmp_path / "client.env"
+    env.write_text('EQUUS_SERVER_URL="https://from-file.example"\nEQUUS_CA=ca.crt\n')
+    environ = {"EQUUS_SERVER_URL": "https://from-env.example"}
+    load_env_file(str(env), environ)
+    assert environ == {"EQUUS_SERVER_URL": "https://from-env.example", "EQUUS_CA": "ca.crt"}
+
+
+@pytest.mark.parametrize("line", ["PATH=/tmp", "EQUUS_SERVER_URL", "EQUUS-X=1", "=x"])
+def test_env_file_refuses_other_lines(tmp_path, line):
+    from equus_express.client import load_env_file
+    env = tmp_path / "client.env"
+    env.write_text(line + "\n")
+    with pytest.raises(ValueError):
+        load_env_file(str(env), {})
+
+
+def test_main_named_env_file_must_exist(tmp_path, monkeypatch, capsys, _patch_sys_argv):
+    monkeypatch.setenv("EQUUS_ENV_FILE", str(tmp_path / "missing.env"))
+    with patch.object(sys, 'argv', ["secure_client.py"]):
+        with pytest.raises(SystemExit) as excinfo:
+            from equus_express.client import main; main()
+    assert excinfo.value.code == 1
+    assert "env file" in capsys.readouterr().out
