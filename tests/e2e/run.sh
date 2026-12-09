@@ -28,8 +28,9 @@ done
 zenohd="${ZENOHD:-$(command -v zenohd || true)}"
 [[ -x "$zenohd" ]] || { echo "no zenohd (set ZENOHD)" >&2; exit 2; }
 traefik="${TRAEFIK:-$(command -v traefik || true)}"
+otelcol="${OTELCOL:-$(command -v otelcol-contrib || true)}"
 
-port=$((20000 + RANDOM % 20000)); idp=$((port + 1)); ros=$((port + 2)); zport=$((port + 3)); tport=$((port + 4))
+port=$((20000 + RANDOM % 20000)); idp=$((port + 1)); ros=$((port + 2)); zport=$((port + 3)); tport=$((port + 4)); oport=$((port + 5))
 
 echo "== certificates"
 cd "$work"
@@ -70,6 +71,33 @@ echo "== upstreams"
 python3 -I "$here/rosbridge_stub.py" --port "$ros" --log "$work/rosbridge.log" & pids+=($!)
 python3 -I "$here/oidc_provider.py" --port "$idp" & pids+=($!)
 touch rosbridge.log
+otlp_env=()
+if [[ -x "$otelcol" ]]; then
+  # A real OpenTelemetry Collector receives the SenML readings (OTLP/HTTP)
+  # and writes what it accepted to otlp.jsonl.
+  cat > otelcol.yml <<YAML
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:$oport
+exporters:
+  file:
+    path: $work/otlp.jsonl
+    flush_interval: 100ms
+service:
+  telemetry:
+    metrics:
+      level: none
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      exporters: [file]
+YAML
+  "$otelcol" --config "$work/otelcol.yml" >otelcol.log 2>&1 & pids+=($!)
+  otlp_env=(EQUUS_OTLP_ENDPOINT="http://127.0.0.1:$oport")
+  export E2E_OTLP_FILE="$work/otlp.jsonl"
+fi
 sleep 1
 
 echo "== equus-express on :$port"
@@ -82,6 +110,7 @@ env -i PATH="$PATH" HOME="$HOME" SOFTHSM2_CONF="$SOFTHSM2_CONF" RUST_LOG="${RUST
   EQUUS_POLICY="$here/policy.toml" EQUUS_DB="$work/equus.db" \
   EQUUS_ZENOH_CONNECT="tcp/127.0.0.1:$zport" EQUUS_ROSBRIDGE_URL="ws://127.0.0.1:$ros" \
   EQUUS_PKCS11_MODULE="$module" EQUUS_PKCS11_TOKEN=equus-e2e EQUUS_PKCS11_PIN_FILE="$work/pin" \
+  "${otlp_env[@]}" \
   "$root/target/debug/equus-express" >server.log 2>&1 & pids+=($!)
 for _ in $(seq 50); do
   grep -q "connected to zenohd" server.log 2>/dev/null && break
@@ -137,6 +166,8 @@ YAML
 else
   echo "== no traefik: skipping the passTLSClientCert checks (set TRAEFIK)"
 fi
+[[ -x "$otelcol" ]] && echo "== otelcol on :$oport (receives SenML readings over OTLP)" \
+  || echo "== no otelcol: checking SenML without the OTLP export (set OTELCOL)"
 
 echo "== checks"
 [[ -n "${E2E_HOLD:-}" ]] && { echo "port=$port idp=$idp work=$work"; sleep "$E2E_HOLD"; }
@@ -145,6 +176,7 @@ E2E_PORT=$port E2E_IDP_PORT=$idp E2E_DIR="$work" python3 -I "$here/client.py" ||
 if [[ $rc -ne 0 ]]; then
   echo "--- server.log"; tail -40 server.log
   [[ -s traefik.log ]] && { echo "--- traefik.log"; tail -20 traefik.log; }
+  [[ -s otelcol.log ]] && { echo "--- otelcol.log"; tail -20 otelcol.log; }
 fi
 if [[ -s e2e.csr ]]; then
   openssl req -in e2e.csr -noout -verify 2>&1 | sed 's/^/  openssl: /'

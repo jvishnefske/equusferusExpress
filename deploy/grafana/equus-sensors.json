@@ -1,0 +1,104 @@
+{
+  "title": "Equus Express · sensors",
+  "uid": "equus-sensors",
+  "description": "SenML readings pushed by devices to equus-express and exported over OTLP (metrics equus.sensor.*). Queries match both Prometheus' translated names (equus_sensor_co2_ppm) and untranslated UTF-8 names (equus.sensor.co2).",
+  "tags": ["equus-express", "senml", "sensors"],
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "graphTooltip": 1,
+  "time": { "from": "now-6h", "to": "now" },
+  "refresh": "30s",
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "label": "Data source",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": {}
+      },
+      {
+        "name": "device",
+        "label": "Device",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "${datasource}" },
+        "query": { "query": "label_values({__name__=~\"equus.sensor.*\"}, device_id)", "refId": "devices" },
+        "definition": "label_values({__name__=~\"equus.sensor.*\"}, device_id)",
+        "includeAll": true,
+        "multi": true,
+        "refresh": 2,
+        "current": { "text": "All", "value": "$__all" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Now",
+      "gridPos": { "x": 0, "y": 0, "w": 24, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        { "refId": "T", "expr": "last_over_time({__name__=~\"equus.sensor.temperature.*\", device_id=~\"$device\"}[15m])", "legendFormat": "{{device_id}} temperature" },
+        { "refId": "H", "expr": "last_over_time({__name__=~\"equus.sensor.humidity.*\", device_id=~\"$device\"}[15m])", "legendFormat": "{{device_id}} humidity" },
+        { "refId": "C", "expr": "last_over_time({__name__=~\"equus.sensor.co2.*\", device_id=~\"$device\"}[15m])", "legendFormat": "{{device_id}} CO₂" },
+        { "refId": "P", "expr": "last_over_time({__name__=~\"equus.sensor.pressure.*\", device_id=~\"$device\"}[15m])", "legendFormat": "{{device_id}} pressure" }
+      ],
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "value", "graphMode": "area", "textMode": "value_and_name" },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          { "matcher": { "id": "byFrameRefID", "options": "T" }, "properties": [{ "id": "unit", "value": "celsius" }, { "id": "decimals", "value": 1 }] },
+          { "matcher": { "id": "byFrameRefID", "options": "H" }, "properties": [{ "id": "unit", "value": "humidity" }, { "id": "decimals", "value": 0 }] },
+          { "matcher": { "id": "byFrameRefID", "options": "C" }, "properties": [{ "id": "unit", "value": "ppm" }, { "id": "decimals", "value": 0 },
+            { "id": "thresholds", "value": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 1000 }, { "color": "red", "value": 1500 }] } }] },
+          { "matcher": { "id": "byFrameRefID", "options": "P" }, "properties": [{ "id": "unit", "value": "pressurepa" }, { "id": "decimals", "value": 0 }] }
+        ]
+      }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Temperature",
+      "gridPos": { "x": 0, "y": 4, "w": 12, "h": 9 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "refId": "A", "expr": "{__name__=~\"equus.sensor.temperature.*\", device_id=~\"$device\"}", "legendFormat": "{{device_id}} · {{sensor_name}}" }],
+      "fieldConfig": { "defaults": { "unit": "celsius", "decimals": 1 }, "overrides": [] }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Relative humidity",
+      "gridPos": { "x": 12, "y": 4, "w": 12, "h": 9 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "refId": "A", "expr": "{__name__=~\"equus.sensor.humidity.*\", device_id=~\"$device\"}", "legendFormat": "{{device_id}} · {{sensor_name}}" }],
+      "fieldConfig": { "defaults": { "unit": "humidity", "min": 0, "max": 100 }, "overrides": [] }
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "CO₂",
+      "gridPos": { "x": 0, "y": 13, "w": 12, "h": 9 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "refId": "A", "expr": "{__name__=~\"equus.sensor.co2.*\", device_id=~\"$device\"}", "legendFormat": "{{device_id}} · {{sensor_name}}" }],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ppm",
+          "custom": { "thresholdsStyle": { "mode": "line+area" } },
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "transparent", "value": null }, { "color": "yellow", "value": 1000 }, { "color": "red", "value": 1500 }] }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Pressure",
+      "gridPos": { "x": 12, "y": 13, "w": 12, "h": 9 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "refId": "A", "expr": "{__name__=~\"equus.sensor.pressure.*\", device_id=~\"$device\"}", "legendFormat": "{{device_id}} · {{sensor_name}}" }],
+      "fieldConfig": { "defaults": { "unit": "pressurepa", "decimals": 0 }, "overrides": [] }
+    }
+  ]
+}

@@ -48,6 +48,15 @@ CREATE TABLE IF NOT EXISTS device_config (
     FOREIGN KEY (device_id) REFERENCES devices (device_id)
 );
 CREATE INDEX IF NOT EXISTS telemetry_by_device ON telemetry (device_id, received_at);
+CREATE TABLE IF NOT EXISTS sensor_latest (
+    device_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    quantity TEXT NOT NULL,
+    unit TEXT,
+    value REAL NOT NULL,
+    time_ms INTEGER NOT NULL,
+    PRIMARY KEY (device_id, name)
+);
 ";
 
 impl Db {
@@ -96,7 +105,7 @@ fn default_config() -> Value {
 }
 
 /// The calling device, with the `device` role.
-fn device(app: &AppState, p: &Principal) -> Result<Device, ApiError> {
+pub(crate) fn device(app: &AppState, p: &Principal) -> Result<Device, ApiError> {
     match p {
         Principal::Device(d) => {
             app.role(p, "device")?;

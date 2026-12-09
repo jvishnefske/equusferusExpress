@@ -62,6 +62,15 @@ async function loadTelemetry(id) {
   $("telemetry").textContent = JSON.stringify(t.telemetry, null, 2);
 }
 
+async function loadSensors() {
+  const { sensors } = await get("/api/admin/sensors");
+  const tbody = $("sensor-rows");
+  tbody.replaceChildren();
+  for (const s of sensors) {
+    tbody.append(row([s.device_id, s.quantity, s.value, s.unit ?? "", new Date(s.time_ms).toLocaleString(), el("code", s.name)]));
+  }
+}
+
 async function loadKeys() {
   const r = await get("/api/subtle/keys");
   $("token").textContent = r.token;
@@ -103,7 +112,7 @@ async function loadAudit() {
   }
 }
 
-const loaders = { status: loadStatus, devices: loadDevices, keys: loadKeys, audit: loadAudit };
+const loaders = { status: loadStatus, devices: loadDevices, sensors: loadSensors, keys: loadKeys, audit: loadAudit };
 let current = "status";
 
 function show(tab) {
@@ -135,5 +144,5 @@ document.addEventListener("DOMContentLoaded", () => {
     } catch (e) { showError(e); }
   });
   show("status");
-  setInterval(() => { if (current === "audit" || current === "status") loaders[current]().catch(showError); }, 5000);
+  setInterval(() => { if (["audit", "status", "sensors"].includes(current)) loaders[current]().catch(showError); }, 5000);
 });
