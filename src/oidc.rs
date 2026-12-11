@@ -50,6 +50,9 @@ pub struct Discovery {
     pub jwks_uri: String,
     #[serde(default)]
     pub end_session_endpoint: Option<String>,
+    /// RFC 7662; enrolment checks an operator's token with it.
+    #[serde(default)]
+    pub introspection_endpoint: Option<String>,
     #[serde(default)]
     pub code_challenge_methods_supported: Option<Vec<String>>,
 }
@@ -77,6 +80,17 @@ pub struct Oidc {
     keys: RwLock<Keys>,
     pending: Mutex<HashMap<String, Pending>>,
     sessions: Mutex<HashMap<String, (User, Instant)>>,
+}
+
+/// Why a login's callback failed.
+#[derive(Debug)]
+pub enum LoginError {
+    /// The callback does not belong to a login this browser started.
+    State(&'static str),
+    /// The issuer would not exchange the code.
+    Exchange(String),
+    /// The ID token is not one for this login.
+    Token(String),
 }
 
 pub fn random_token() -> String {
@@ -256,22 +270,32 @@ impl Oidc {
         Ok((u.into(), binding))
     }
 
+    /// Whether `state` belongs to a login this browser (`binding`) started:
+    /// None when either is missing or the login is unknown. Changes nothing.
+    pub fn login_matches(&self, state: Option<&str>, binding: Option<&str>) -> Option<bool> {
+        let (state, binding) = (state?, binding?);
+        let p = self.pending.lock().unwrap();
+        let pending = p.get(state).filter(|p| p.at.elapsed() < LOGIN_TTL)?;
+        let sent: [u8; 32] = Sha256::digest(binding.as_bytes()).into();
+        Some(sent == pending.binding)
+    }
+
     /// Finishes a login: the code for tokens, the ID token checked (and its
     /// nonce), a session made. `binding` is the login cookie this browser
     /// sent: a callback from a browser that did not start the login (a
     /// forged one, carrying someone else's code) is refused. Returns
-    /// (session id, where to go, lifetime).
-    pub async fn callback(&self, code: &str, state: &str, binding: Option<&str>) -> Result<(String, String, Duration), String> {
+    /// (session id, where to go, lifetime, who).
+    pub async fn callback(&self, code: &str, state: &str, binding: Option<&str>) -> Result<(String, String, Duration, User), LoginError> {
         let p = self
             .pending
             .lock()
             .unwrap()
             .remove(state)
             .filter(|p| p.at.elapsed() < LOGIN_TTL)
-            .ok_or("unknown or expired login (start again)")?;
+            .ok_or(LoginError::State("unknown or expired login"))?;
         let sent: Option<[u8; 32]> = binding.map(|b| Sha256::digest(b.as_bytes()).into());
         if sent != Some(p.binding) {
-            return Err("this browser did not start that login".into());
+            return Err(LoginError::State("this browser did not start that login"));
         }
         let form = [
             ("grant_type", "authorization_code"),
@@ -284,30 +308,98 @@ impl Oidc {
         if let Some(secret) = &self.cfg.client_secret {
             req = req.basic_auth(&self.cfg.client_id, Some(secret));
         }
-        let resp: Value = req
-            .send()
-            .await
-            .map_err(|e| format!("token endpoint: {e}"))?
-            .json()
-            .await
-            .map_err(|e| format!("token endpoint: {e}"))?;
-        let id_token = resp.get("id_token").and_then(Value::as_str).ok_or_else(|| match resp.get("error") {
-            Some(e) => format!("token endpoint: {e}"),
-            None => "token endpoint returned no id_token".into(),
+        // Only the status and the error code are kept: the body is the
+        // issuer's, and is not ours to copy into logs.
+        let resp = req.send().await.map_err(|e| LoginError::Exchange(format!("token endpoint: {}", e.without_url())))?;
+        let status = resp.status();
+        let resp: Value = resp.json().await.map_err(|_| LoginError::Exchange(format!("token endpoint: HTTP {}", status.as_u16())))?;
+        let id_token = resp.get("id_token").and_then(Value::as_str).ok_or_else(|| {
+            LoginError::Exchange(match resp.get("error").and_then(Value::as_str) {
+                Some(e) => format!("token endpoint: HTTP {} ({})", status.as_u16(), provider_refusal(e).2),
+                None => format!("token endpoint: HTTP {}, no id_token", status.as_u16()),
+            })
         })?;
-        let claims = self.verify(id_token, &self.cfg.client_id).await?;
-        if claims.get("nonce").and_then(Value::as_str) != Some(p.nonce.as_str()) {
-            return Err("ID token nonce does not match this login".into());
+        let claims = self.verify(id_token, &self.cfg.client_id).await.map_err(LoginError::Token)?;
+        if let Some(why) = id_token_refusal(&claims, &self.cfg.client_id, &p.nonce) {
+            return Err(LoginError::Token(why.into()));
         }
-        let user = user_from_claims(&claims, &self.cfg.groups_claim, "session")?;
+        let user = user_from_claims(&claims, &self.cfg.groups_claim, "session").map_err(LoginError::Token)?;
         // The session lasts EQUUS_SESSION_HOURS: ID tokens are often minutes
         // long, and what they vouch for is the login, which this records.
         let life = self.cfg.session_lifetime;
         let id = random_token();
         let mut s = self.sessions.lock().unwrap();
         s.retain(|_, (_, exp)| *exp > Instant::now());
-        s.insert(id.clone(), (user, Instant::now() + life));
-        Ok((id, p.next, life))
+        s.insert(id.clone(), (user.clone(), Instant::now() + life));
+        Ok((id, p.next, life, user))
+    }
+
+    /// The issuer's own view of a token (RFC 7662), asked as this server's
+    /// client. The answer's `active` says whether the token still stands,
+    /// which a signature check alone cannot (a revoked session, a sign-out).
+    pub async fn introspect(&self, token: &str) -> Result<Value, String> {
+        let endpoint = self.discovery.introspection_endpoint.as_deref().ok_or("the issuer names no introspection endpoint")?;
+        let secret = self.cfg.client_secret.as_deref().ok_or("introspection needs the client secret")?;
+        // RFC 6749 2.3.1: the id and the secret are form-encoded before base64.
+        let enc = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+        let basic = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", enc(&self.cfg.client_id), enc(secret)));
+        let r = self
+            .http
+            .post(endpoint)
+            .header("authorization", format!("Basic {basic}"))
+            .timeout(Duration::from_secs(5))
+            .form(&[("token", token), ("token_type_hint", "access_token")])
+            .send()
+            .await
+            .map_err(|e| format!("introspection: {}", e.without_url()))?;
+        if !r.status().is_success() {
+            // Only the status: the body is the issuer's, and is not ours to log.
+            return Err(format!("introspection answered HTTP {}", r.status().as_u16()));
+        }
+        r.json().await.map_err(|_| "introspection answered something that is not JSON".to_string())
+    }
+
+    pub fn issuer(&self) -> &str {
+        &self.cfg.issuer
+    }
+
+    pub fn client_id(&self) -> &str {
+        &self.cfg.client_id
+    }
+
+    pub fn groups_claim(&self) -> &str {
+        &self.cfg.groups_claim
+    }
+
+    /// An instance that never talks to an issuer until asked to, for tests.
+    #[cfg(test)]
+    pub fn for_tests(cfg: OidcConfig, introspection_endpoint: Option<String>) -> Oidc {
+        Oidc {
+            redirect_uri: "https://equus.example.com/auth/callback".into(),
+            post_logout: "https://equus.example.com/".into(),
+            discovery: Discovery {
+                issuer: cfg.issuer.clone(),
+                authorization_endpoint: format!("{}/authorize", cfg.issuer),
+                token_endpoint: format!("{}/token", cfg.issuer),
+                jwks_uri: format!("{}/jwks", cfg.issuer),
+                end_session_endpoint: None,
+                introspection_endpoint,
+                code_challenge_methods_supported: None,
+            },
+            cfg,
+            http: reqwest::Client::new(),
+            keys: RwLock::new(Keys { fetched: Instant::now(), keys: vec![] }),
+            pending: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// A signed-in session for `user`; its cookie value.
+    #[cfg(test)]
+    pub fn insert_session(&self, user: User) -> String {
+        let id = random_token();
+        self.sessions.lock().unwrap().insert(id.clone(), (user, Instant::now() + Duration::from_secs(3600)));
+        id
     }
 
     pub fn session(&self, id: &str) -> Option<User> {
@@ -315,23 +407,57 @@ impl Oidc {
         s.get(id).filter(|(_, exp)| *exp > Instant::now()).map(|(u, _)| u.clone())
     }
 
-    /// Ends a session; returns where to send the browser.
-    pub fn logout(&self, id: Option<&str>) -> String {
+    /// Ends a session.
+    pub fn logout(&self, id: Option<&str>) {
         if let Some(id) = id {
             self.sessions.lock().unwrap().remove(id);
         }
-        match &self.discovery.end_session_endpoint {
-            Some(end) => match url::Url::parse(end) {
-                Ok(mut u) => {
-                    u.query_pairs_mut()
-                        .append_pair("client_id", &self.cfg.client_id)
-                        .append_pair("post_logout_redirect_uri", &self.post_logout);
-                    u.into()
-                }
-                Err(_) => "/".into(),
-            },
-            None => "/".into(),
-        }
+    }
+
+    /// Where a browser ends its session at the issuer too, if the issuer
+    /// offers that.
+    pub fn provider_logout_url(&self) -> Option<String> {
+        let mut u = url::Url::parse(self.discovery.end_session_endpoint.as_deref()?).ok()?;
+        u.query_pairs_mut().append_pair("client_id", &self.cfg.client_id).append_pair("post_logout_redirect_uri", &self.post_logout);
+        Some(u.into())
+    }
+}
+
+/// Why a verified ID token's claims do not belong to this login, or None
+/// when they do (OpenID Connect Core 3.1.3.7). The signature, issuer,
+/// audience and expiry are already checked; this keeps out a token meant
+/// for another client (`azp`) or for another login (`nonce`).
+pub fn id_token_refusal(claims: &Value, client_id: &str, nonce: &str) -> Option<&'static str> {
+    let aud_count = match claims.get("aud") {
+        Some(Value::Array(a)) => a.len(),
+        Some(Value::String(_)) => 1,
+        _ => 0,
+    };
+    match claims.get("azp") {
+        Some(azp) if azp.as_str() != Some(client_id) => return Some("wrong authorized party"),
+        None if aud_count > 1 => return Some("wrong authorized party"),
+        _ => {}
+    }
+    if claims.get("nonce").and_then(Value::as_str) != Some(nonce) {
+        return Some("wrong nonce");
+    }
+    None
+}
+
+/// What to tell a browser the identity provider sent back with `error`
+/// (RFC 6749 4.1.2.1): the status and the page text. Only the error code
+/// is shown, and only in the shape the specifications define; everything
+/// in that redirect comes through the browser, so the provider's
+/// `error_description` is never repeated. `access_denied` is the person's
+/// own refusal (403); any other code means the request itself was one the
+/// provider would not honour (400).
+pub fn provider_refusal(error: &str) -> (u16, String, &str) {
+    let shaped = !error.is_empty() && error.len() <= 64 && error.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    let code = if shaped { error } else { "error" };
+    if code == "access_denied" {
+        (403, "Sign-in was cancelled or refused at the identity provider (access_denied). Start again at /login.".into(), code)
+    } else {
+        (400, format!("Sign-in was refused by the identity provider ({code}). Start again at /login."), code)
     }
 }
 
@@ -376,6 +502,33 @@ mod tests {
             json!({"sub": "u1", "email": "a@x.org", "email_verified": "true"}),
         ] {
             assert_eq!(user_from_claims(&c, "groups", "bearer").unwrap().email, None, "{c}");
+        }
+    }
+
+    #[test]
+    fn an_id_token_for_another_client_or_login_is_refused() {
+        let ok = json!({"aud": "admin", "nonce": "n1"});
+        assert_eq!(id_token_refusal(&ok, "admin", "n1"), None);
+        assert_eq!(id_token_refusal(&json!({"aud": ["admin", "other"], "azp": "admin", "nonce": "n1"}), "admin", "n1"), None);
+        assert_eq!(id_token_refusal(&json!({"aud": ["admin", "other"], "nonce": "n1"}), "admin", "n1"), Some("wrong authorized party"));
+        assert_eq!(id_token_refusal(&json!({"aud": "admin", "azp": "other", "nonce": "n1"}), "admin", "n1"), Some("wrong authorized party"));
+        assert_eq!(id_token_refusal(&json!({"aud": "admin", "azp": 7, "nonce": "n1"}), "admin", "n1"), Some("wrong authorized party"));
+        assert_eq!(id_token_refusal(&json!({"aud": "admin", "nonce": "n2"}), "admin", "n1"), Some("wrong nonce"));
+        assert_eq!(id_token_refusal(&json!({"aud": "admin"}), "admin", "n1"), Some("wrong nonce"));
+    }
+
+    #[test]
+    fn a_provider_refusal_names_the_code_and_nothing_else() {
+        let (status, text, code) = provider_refusal("invalid_scope");
+        assert_eq!((status, code), (400, "invalid_scope"));
+        assert_eq!(text, "Sign-in was refused by the identity provider (invalid_scope). Start again at /login.");
+        let (status, text, _) = provider_refusal("access_denied");
+        assert_eq!(status, 403);
+        assert!(text.contains("cancelled or refused") && text.contains("(access_denied)"));
+        for hostile in ["<script>alert(1)</script>", "Invalid_Scope", "a b", "", &"x".repeat(65)] {
+            let (status, text, code) = provider_refusal(hostile);
+            assert_eq!((status, code), (400, "error"), "{hostile}");
+            assert!(!text.contains('<') && text.contains("(error)"));
         }
     }
 

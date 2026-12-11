@@ -13,17 +13,26 @@
 
 mod admin;
 mod app;
+mod certs;
 mod config;
+#[cfg(test)]
+mod console_tests;
 mod devices;
+mod enroll;
 mod identity;
 mod keys;
+mod live;
+mod metrics;
 mod oidc;
 mod otlp;
 mod policy;
 mod ros_ws;
 mod senml;
 mod sensors;
+mod store;
 mod subtle;
+#[cfg(test)]
+mod testkit;
 mod tls;
 mod ws;
 mod zenoh_ws;
@@ -35,10 +44,13 @@ use axum::Router;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-fn router(app: AppState) -> Router {
+pub(crate) fn router(app: AppState) -> Router {
+    let csp = axum::http::HeaderValue::from_str(&admin::content_security_policy(app.cfg.console.grafana_url.as_ref()))
+        .expect("an origin is a header value");
     Router::new()
         .route("/", get(admin::root))
         .route("/health", get(admin::health))
+        .route("/healthz", get(admin::healthz))
         // device API (mTLS)
         .route("/api/register", post(devices::register))
         .route("/api/device/info", get(devices::info))
@@ -62,16 +74,36 @@ fn router(app: AppState) -> Router {
         .route("/api/subtle/digest", post(subtle::digest))
         .route("/api/subtle/csr", post(subtle::csr))
         .route("/api/subtle/{method}", post(subtle::unsupported).get(subtle::unsupported))
+        .route("/api/admin/journal", get(admin::journal))
+        // the owner's console: certificate requests, the signer's queue,
+        // mesh enrolment, the broker view and Prometheus metrics
+        .route("/api/me", get(metrics::me))
+        .route("/api/config", get(metrics::config))
+        .route("/api/channels", get(metrics::channels))
+        .route("/metrics", get(metrics::metrics))
+        .route("/api/certs", get(certs::list).post(certs::request))
+        .route("/api/certs/{rid}/cert.pem", get(certs::download))
+        .route("/api/certs/{rid}/cancel", post(certs::cancel))
+        .route("/api/signer/pending", get(certs::signer_pending))
+        .route("/api/signer/claim", post(certs::signer_claim))
+        .route("/api/signer/result", post(certs::signer_result))
+        .route("/api/enroll", post(enroll::enroll).layer(DefaultBodyLimit::max(enroll::MAX_BODY)))
         // sign-in
+        .route("/login", get(admin::login))
         .route("/auth/login", get(admin::login))
         .route("/auth/callback", get(admin::callback))
-        .route("/auth/logout", get(admin::logout).post(admin::logout))
+        .route("/logout", post(admin::logout).get(admin::logout_needs_post))
+        .route("/auth/logout", post(admin::logout).get(admin::logout_needs_post))
+        .route("/auth/signed-out", get(admin::signed_out))
         .route("/auth/me", get(admin::me))
         // terminated WebSockets
         .route("/zenoh", get(zenoh_ws::handler))
         .route("/ros", get(ros_ws::handler))
         .layer(DefaultBodyLimit::max(1 << 20))
-        .layer(axum::middleware::map_response(admin::security_headers))
+        .layer(axum::middleware::map_response(move |r: axum::response::Response| {
+            let csp = csp.clone();
+            async move { admin::security_headers(r, &csp) }
+        }))
         .with_state(app)
 }
 
@@ -143,6 +175,23 @@ async fn start() -> Result<(), String> {
         }
         None => None,
     };
+    let console = &cfg.console;
+    std::fs::create_dir_all(&console.data_dir).map_err(|e| format!("{}: {e}", console.data_dir.display()))?;
+    let requests = store::Requests::new(&console.data_dir);
+    let journal = store::Journal::file(&console.data_dir, console.audit_max_bytes);
+    for (name, set) in [("EQUUS_SIGNER_TOKEN", console.signer_token.is_some()), ("EQUUS_METRICS_TOKEN", console.metrics_token.is_some())] {
+        if !set {
+            tracing::warn!("{name} is not set; the related function is off");
+        }
+    }
+    if !enroll::configured(console) {
+        tracing::warn!("EQUUS_MW_PKI_BIN, EQUUS_MW_PKI_KEY and EQUUS_MW_PKI_CA are not all set; enrolment answers 503");
+    }
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())?;
     let listener = tokio::net::TcpListener::bind(cfg.listen).await.map_err(|e| format!("{}: {e}", cfg.listen))?;
     tracing::info!(
         listen = %cfg.listen,
@@ -163,6 +212,10 @@ async fn start() -> Result<(), String> {
         stats: Stats::default(),
         trust,
         otlp,
+        requests,
+        journal,
+        enroll: enroll::Enroll::default(),
+        http,
     });
     connect_zenoh(app.clone());
     tls::serve(listener, tls, router(app.clone()), app).await;
@@ -217,38 +270,12 @@ mod tests {
     }
 
     fn app_with(otlp: Option<otlp::Exporter>) -> AppState {
-        let cfg = config::Config {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            public_url: None,
-            tls_cert: "/dev/null".into(),
-            tls_key: "/dev/null".into(),
-            client_ca: None,
-            proxy_ca: None,
-            proxy_names: vec![],
-            oidc: None,
-            policy: "/dev/null".into(),
-            db: ":memory:".into(),
-            zenoh_connect: vec![],
-            rosbridge: None,
-            pkcs11: config::Pkcs11Config { module: "/dev/null".into(), token: None, pin: String::new(), so_pin: None },
-            otlp: None,
-        };
-        Arc::new(App {
-            cfg,
-            policy: policy::Policy::parse(POLICY).unwrap(),
-            audit: policy::Audit::new(100),
-            oidc: None,
-            keys: keys::KeyStore::new(Box::new(keys::fake::FakeChip::default()), "fake".into()),
-            db: devices::Db::memory(),
-            zenoh: OnceLock::new(),
-            stats: Stats::default(),
-            trust: tls::testpki::trust(&DEVICES, Some((&PROXIES, &["traefik"]))),
-            otlp,
-        })
+        // The directory outlives the test: these tests keep nothing in it.
+        let kit = crate::testkit::Kit::build(POLICY, |_| {}, None, otlp);
+        kit.app.clone()
     }
 
-    static DEVICES: std::sync::LazyLock<tls::testpki::Ca> = std::sync::LazyLock::new(|| tls::testpki::Ca::new("devices"));
-    static PROXIES: std::sync::LazyLock<tls::testpki::Ca> = std::sync::LazyLock::new(|| tls::testpki::Ca::new("proxies"));
+    use crate::testkit::DEVICES;
 
     fn dev(id: &str) -> Option<Device> {
         Some(Device { id: id.into(), subject: format!("CN={id}"), fingerprint: "ab".repeat(32), sans: vec![], spki_der: vec![0x30, 0] })

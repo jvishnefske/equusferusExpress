@@ -44,6 +44,162 @@ pub struct Config {
     /// OpenTelemetry metrics (OTLP/HTTP). Without it they are only kept as
     /// the latest value per sensor.
     pub otlp: Option<crate::otlp::OtlpConfig>,
+    pub console: ConsoleConfig,
+}
+
+/// The owner's console: certificate requests, the signer's queue, mesh
+/// enrolment and Prometheus metrics. Each part is off until its settings
+/// are present.
+#[derive(Debug, Clone, Default)]
+pub struct ConsoleConfig {
+    /// EQUUS_DATA_DIR: where requests.json and audit.log live (default: the
+    /// directory of EQUUS_DB).
+    pub data_dir: PathBuf,
+    /// EQUUS_AUDIT_MAX_BYTES (default 10 MiB): audit.log moves to
+    /// audit.log.1 at this size.
+    pub audit_max_bytes: u64,
+    /// EQUUS_SIGNER_TOKEN_FILE (or EQUUS_SIGNER_TOKEN): the bearer token of
+    /// the certificate signer, `service:signer` in the policy.
+    pub signer_token: Option<String>,
+    /// EQUUS_METRICS_TOKEN_FILE (or EQUUS_METRICS_TOKEN): the bearer token
+    /// Prometheus scrapes /metrics with, `service:metrics` in the policy.
+    pub metrics_token: Option<String>,
+    /// EQUUS_TRUSTED_PROXY: addresses or CIDRs of a reverse proxy. Only a
+    /// request from one of them has its client address taken from the
+    /// rightmost X-Forwarded-For entry.
+    pub trusted_proxy: Vec<Cidr>,
+    /// EQUUS_ENROLL_CLIENT_ID (default `mwctl`): the client an enrolment
+    /// token must have been issued to.
+    pub enroll_client_id: String,
+    /// EQUUS_ENROLL_AUDIENCE (default: the OIDC client id): the audience an
+    /// enrolment token must carry.
+    pub enroll_audience: Option<String>,
+    /// EQUUS_ENROLL_RATE_BURST and EQUUS_ENROLL_RATE_PER_MIN (default 10
+    /// each): attempts per client address.
+    pub enroll_burst: u32,
+    pub enroll_per_min: u32,
+    /// EQUUS_ROUTER_NAMES: the DNS names a `router` certificate may carry,
+    /// comma-separated. Empty refuses the profile.
+    pub router_names: Vec<String>,
+    /// EQUUS_MW_PKI_BIN, EQUUS_MW_PKI_KEY, EQUUS_MW_PKI_CA: the mesh CA
+    /// tool, the CA key's label on its token and the CA certificate (PEM).
+    /// Enrolment answers 503 until all three are set.
+    pub pki_bin: Option<PathBuf>,
+    pub pki_key: Option<String>,
+    pub pki_ca: Option<PathBuf>,
+    /// EQUUS_NATS_MONITOR_URL: a NATS server's monitoring port, for the
+    /// broker view (/api/channels) and the pubsub_* metrics.
+    pub nats_monitor: Option<url::Url>,
+    /// EQUUS_GRAFANA_URL and EQUUS_GRAFANA_DASHBOARD: panels the page embeds.
+    pub grafana_url: Option<url::Url>,
+    pub grafana_dashboard: Option<String>,
+}
+
+/// An address block: one address, or `address/bits`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cidr {
+    addr: std::net::IpAddr,
+    bits: u8,
+}
+
+impl Cidr {
+    pub fn parse(s: &str) -> Result<Cidr, String> {
+        let (a, bits) = match s.split_once('/') {
+            Some((a, b)) => (a, Some(b)),
+            None => (s, None),
+        };
+        let addr: std::net::IpAddr = a.trim().parse().map_err(|_| format!("not an address: {s}"))?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let bits = match bits {
+            Some(b) => b.trim().parse::<u8>().ok().filter(|b| *b <= max).ok_or_else(|| format!("bad prefix length: {s}"))?,
+            None => max,
+        };
+        Ok(Cidr { addr, bits })
+    }
+
+    pub fn contains(&self, ip: std::net::IpAddr) -> bool {
+        use std::net::IpAddr::{V4, V6};
+        let ip = match ip {
+            V6(v6) => v6.to_ipv4_mapped().map(V4).unwrap_or(V6(v6)),
+            v4 => v4,
+        };
+        match (self.addr, ip) {
+            (V4(a), V4(b)) => {
+                let mask = if self.bits == 0 { 0 } else { u32::MAX << (32 - u32::from(self.bits)) };
+                u32::from(a) & mask == u32::from(b) & mask
+            }
+            (V6(a), V6(b)) => {
+                let mask = if self.bits == 0 { 0 } else { u128::MAX << (128 - u32::from(self.bits)) };
+                u128::from(a) & mask == u128::from(b) & mask
+            }
+            _ => false,
+        }
+    }
+}
+
+fn list(k: &str) -> Vec<String> {
+    var(k).map(|s| s.split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect()).unwrap_or_default()
+}
+
+/// A secret from NAME_FILE (preferred) or NAME.
+fn secret(name: &str) -> Result<Option<String>, String> {
+    match (var(&format!("{name}_FILE")), var(name)) {
+        (Some(f), _) => {
+            let v = std::fs::read_to_string(&f).map_err(|e| format!("{name}_FILE={f}: {e}"))?;
+            Ok(Some(v.trim_end_matches(['\r', '\n']).to_string()).filter(|v| !v.is_empty()))
+        }
+        (None, v) => Ok(v),
+    }
+}
+
+fn number<T: std::str::FromStr>(k: &str, default: T) -> Result<T, String> {
+    match var(k) {
+        Some(v) => v.parse().map_err(|_| format!("{k}={v} is not a number")),
+        None => Ok(default),
+    }
+}
+
+fn http_url(k: &str) -> Result<Option<url::Url>, String> {
+    match var(k) {
+        None => Ok(None),
+        Some(s) => {
+            let u = url::Url::parse(&s).map_err(|e| format!("{k}={s}: {e}"))?;
+            if !matches!(u.scheme(), "http" | "https") {
+                return Err(format!("{k}={s}: want http:// or https://"));
+            }
+            Ok(Some(u))
+        }
+    }
+}
+
+impl ConsoleConfig {
+    fn from_env(db: &std::path::Path) -> Result<ConsoleConfig, String> {
+        let data_dir = match var("EQUUS_DATA_DIR") {
+            Some(d) => PathBuf::from(d),
+            None => db.parent().filter(|d| !d.as_os_str().is_empty()).map(PathBuf::from).unwrap_or_else(|| ".".into()),
+        };
+        Ok(ConsoleConfig {
+            data_dir,
+            audit_max_bytes: number("EQUUS_AUDIT_MAX_BYTES", 10 * 1024 * 1024)?,
+            signer_token: secret("EQUUS_SIGNER_TOKEN")?,
+            metrics_token: secret("EQUUS_METRICS_TOKEN")?,
+            trusted_proxy: list("EQUUS_TRUSTED_PROXY")
+                .iter()
+                .map(|s| Cidr::parse(s).map_err(|e| format!("EQUUS_TRUSTED_PROXY: {e}")))
+                .collect::<Result<_, _>>()?,
+            enroll_client_id: var("EQUUS_ENROLL_CLIENT_ID").unwrap_or_else(|| "mwctl".into()),
+            enroll_audience: var("EQUUS_ENROLL_AUDIENCE"),
+            enroll_burst: number("EQUUS_ENROLL_RATE_BURST", 10)?,
+            enroll_per_min: number("EQUUS_ENROLL_RATE_PER_MIN", 10)?,
+            router_names: list("EQUUS_ROUTER_NAMES"),
+            pki_bin: var("EQUUS_MW_PKI_BIN").map(Into::into),
+            pki_key: var("EQUUS_MW_PKI_KEY"),
+            pki_ca: var("EQUUS_MW_PKI_CA").map(Into::into),
+            nats_monitor: http_url("EQUUS_NATS_MONITOR_URL")?,
+            grafana_url: http_url("EQUUS_GRAFANA_URL")?,
+            grafana_dashboard: var("EQUUS_GRAFANA_DASHBOARD"),
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -160,7 +316,9 @@ impl Config {
             }
             None => None,
         };
+        let db: PathBuf = var("EQUUS_DB").unwrap_or_else(|| "/var/lib/equus-express/equus.db".into()).into();
         Ok(Config {
+            console: ConsoleConfig::from_env(&db)?,
             listen,
             public_url,
             tls_cert: required("EQUUS_TLS_CERT")?.into(),
@@ -172,7 +330,7 @@ impl Config {
                 .unwrap_or_default(),
             oidc,
             policy: required("EQUUS_POLICY")?.into(),
-            db: var("EQUUS_DB").unwrap_or_else(|| "/var/lib/equus-express/equus.db".into()).into(),
+            db,
             zenoh_connect: var("EQUUS_ZENOH_CONNECT")
                 .map(|s| s.split(',').map(|e| e.trim().to_string()).filter(|e| !e.is_empty()).collect())
                 .unwrap_or_default(),
@@ -191,5 +349,26 @@ impl Config {
                 so_pin,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cidr;
+
+    #[test]
+    fn an_address_block_holds_its_addresses_and_no_others() {
+        let c = Cidr::parse("10.42.0.0/16").unwrap();
+        assert!(c.contains("10.42.3.7".parse().unwrap()));
+        assert!(!c.contains("10.43.0.1".parse().unwrap()));
+        assert!(c.contains("::ffff:10.42.0.9".parse().unwrap()), "an IPv4-mapped peer");
+        let one = Cidr::parse("192.0.2.7").unwrap();
+        assert!(one.contains("192.0.2.7".parse().unwrap()) && !one.contains("192.0.2.8".parse().unwrap()));
+        let v6 = Cidr::parse("fd00::/8").unwrap();
+        assert!(v6.contains("fd12::1".parse().unwrap()) && !v6.contains("fe80::1".parse().unwrap()));
+        assert!(Cidr::parse("0.0.0.0/0").unwrap().contains("203.0.113.9".parse().unwrap()));
+        for bad in ["traefik", "10.0.0.0/33", "10.0.0.0/x", ""] {
+            assert!(Cidr::parse(bad).is_err(), "{bad}");
+        }
     }
 }

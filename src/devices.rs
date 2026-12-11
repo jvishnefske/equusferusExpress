@@ -112,7 +112,7 @@ pub(crate) fn device(app: &AppState, p: &Principal) -> Result<Device, ApiError> 
             Ok(d.clone())
         }
         Principal::Anonymous => Err(ApiError::Unauthenticated),
-        Principal::User(_) => Err(ApiError::Forbidden("this is the device API: present a device certificate".into())),
+        Principal::User(_) | Principal::Service(_) => Err(ApiError::Forbidden("this is the device API: present a device certificate".into())),
     }
 }
 

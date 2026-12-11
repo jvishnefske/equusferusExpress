@@ -12,10 +12,12 @@
 <header>
   <h1>Equus Express</h1>
   <span id="who" class="muted"></span>
-  <a href="/auth/logout" class="right">Sign out</a>
+  <form method="post" action="/logout" class="right"><button type="submit" class="plain">Sign out</button></form>
 </header>
 <nav>
   <button data-tab="status" class="on">Status</button>
+  <button data-tab="channels">Channels</button>
+  <button data-tab="certs">Certificates</button>
   <button data-tab="devices">Devices</button>
   <button data-tab="sensors">Sensors</button>
   <button data-tab="keys">Keys</button>
@@ -24,6 +26,34 @@
 <main>
   <section id="status">
     <dl id="status-list" class="grid"></dl>
+  </section>
+
+  <section id="channels" hidden>
+    <h2>Broker</h2>
+    <p class="muted" id="broker-note"></p>
+    <dl id="broker-totals" class="cards"></dl>
+    <div class="scroll"><table><caption>Open connections</caption>
+    <thead><tr><th>Identity</th><th>Address</th><th>Uptime</th><th>Subscriptions</th><th>Messages in</th><th>Messages out</th><th>Bytes in</th><th>Bytes out</th></tr></thead>
+    <tbody id="broker-rows"></tbody></table></div>
+    <h2>Grafana</h2>
+    <p class="muted" id="panels-note"></p>
+    <div id="panels" class="panels"></div>
+  </section>
+
+  <section id="certs" hidden>
+    <h2>Request a client certificate</h2>
+    <p class="muted">Make the key and the request on your own machine; the key never leaves it. The subject must be exactly <code>CN=&lt;identity&gt;</code>, with no extensions. Paste the request here: the signer that holds the CA key signs it.</p>
+    <pre>openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout &lt;id&gt;.key -out &lt;id&gt;.csr -subj "/CN=&lt;id&gt;"</pre>
+    <form id="cert-form">
+      <label>Identity (equal to the request's common name) <input name="identity" pattern="[a-z0-9][a-z0-9-]{0,62}" required autocomplete="off"></label>
+      <label>Certificate request (PEM) <textarea name="csr" rows="6" required spellcheck="false"></textarea></label>
+      <button type="submit">Queue request</button> <span id="cert-msg" class="muted" role="status"></span>
+    </form>
+    <h2>Requests</h2>
+    <p class="muted">pending: waiting for the signer. signing: the signer has claimed it; it never goes back to pending by itself, so a request that stays in signing needs a look at the signer before you cancel it. Enrolments (<code>mwctl enroll</code>) appear here as issued.</p>
+    <div class="scroll"><table><caption>Certificate requests, newest first</caption>
+    <thead><tr><th>Requested</th><th>By</th><th>Identity</th><th>Status</th><th>Serial</th><th>Certificate</th><th></th></tr></thead>
+    <tbody id="cert-rows"></tbody></table></div>
   </section>
 
   <section id="devices" hidden>
@@ -56,9 +86,16 @@
   </section>
 
   <section id="audit" hidden>
+    <h2>Events</h2>
+    <p class="muted">Sign-ins, certificate requests, signer results and enrolments, as written to the journal (audit.log).</p>
+    <div class="scroll"><table><caption>Journal, newest first</caption>
+    <thead><tr><th>Time</th><th>Who</th><th>Event</th><th>Detail</th></tr></thead>
+    <tbody id="journal-rows"></tbody></table></div>
+    <h2>Policy decisions</h2>
     <p class="muted" id="audit-totals"></p>
-    <table><thead><tr><th>Time</th><th>Who</th><th>Action</th><th>Resource</th><th>Decision</th></tr></thead>
-    <tbody id="audit-rows"></tbody></table>
+    <div class="scroll"><table><caption>Decisions, newest first</caption>
+    <thead><tr><th>Time</th><th>Who</th><th>Action</th><th>Resource</th><th>Decision</th></tr></thead>
+    <tbody id="audit-rows"></tbody></table></div>
   </section>
   <p id="error" class="error" hidden></p>
 </main>

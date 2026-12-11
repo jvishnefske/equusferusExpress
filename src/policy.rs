@@ -21,8 +21,11 @@
 //! zenoh_put = ["@/**"]
 //! ```
 //!
-//! `who`: `*` (anyone authenticated), `anonymous`, `device:<glob>` (the
-//! certificate's common name), `user:<sub>`, `email:<glob>`, `group:<name>`.
+//! `who`: `*` (any device or person), `anonymous`, `device:<glob>` (the
+//! certificate's common name), `user:<sub>`, `email:<glob>`, `group:<name>`,
+//! `service:<name>` (a holder of one of this server's own bearer tokens:
+//! `signer`, `metrics`, `rollout`). `*` does not cover services: a machine
+//! token gets only what a rule names it for.
 //!
 //! Resources are Zenoh key expressions, matched by inclusion: a request is
 //! covered when the rule's expression includes all of the requested one, so
@@ -96,6 +99,7 @@ enum Who {
     User(String),
     Email(String),
     Group(String),
+    Service(String),
 }
 
 #[derive(Debug)]
@@ -149,7 +153,8 @@ fn parse_who(s: &str) -> Result<Who, String> {
         Some(("user", u)) => Who::User(u.into()),
         Some(("email", g)) => Who::Email(g.into()),
         Some(("group", g)) => Who::Group(g.into()),
-        _ => return Err(format!("who = {s:?}: want *, anonymous, device:, user:, email: or group:")),
+        Some(("service", g)) => Who::Service(g.into()),
+        _ => return Err(format!("who = {s:?}: want *, anonymous, device:, user:, email:, group: or service:")),
     })
 }
 
@@ -198,6 +203,7 @@ impl Rule {
             (Who::User(s), Principal::User(u)) => *s == u.sub,
             (Who::Email(g), Principal::User(u)) => u.email.as_deref().is_some_and(|e| glob(g, e)),
             (Who::Group(g), Principal::User(u)) => u.groups.iter().any(|x| x == g),
+            (Who::Service(g), Principal::Service(s)) => g == s.name,
             _ => false,
         })
     }
@@ -495,6 +501,28 @@ mod tests {
         let d = device("sensor-1");
         assert!(!p.allows(&d, Action::ZenohSub, "private/x/y"));
         assert!(p.allows(&d, Action::ZenohSub, "public/x"));
+    }
+
+    #[test]
+    fn a_service_gets_only_what_a_rule_names_it_for() {
+        let p = Policy::parse(
+            r#"
+            [[grant]]
+            who = ["*"]
+            roles = ["admin", "signer"]
+            [[grant]]
+            who = ["service:signer"]
+            roles = ["signer"]
+        "#,
+        )
+        .unwrap();
+        let signer = Principal::Service(crate::identity::Service { name: "signer" });
+        let metrics = Principal::Service(crate::identity::Service { name: "metrics" });
+        assert!(p.allows(&signer, Action::Role, "signer"));
+        assert!(!p.allows(&signer, Action::Role, "admin"), "`*` is devices and people");
+        assert!(!p.allows(&metrics, Action::Role, "signer"));
+        assert!(!p.allows(&metrics, Action::Role, "metrics"), "no grant, no access");
+        assert_eq!(signer.label(), "service:signer");
     }
 
     #[test]

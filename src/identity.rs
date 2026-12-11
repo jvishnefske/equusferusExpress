@@ -8,7 +8,16 @@ use serde::Serialize;
 pub enum Principal {
     Device(Device),
     User(User),
+    /// A machine holding one of this server's own bearer tokens: the
+    /// certificate signer (`signer`), the metrics scraper (`metrics`) or
+    /// the rollout agent (`rollout`). The policy names it `service:<name>`.
+    Service(Service),
     Anonymous,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Service {
+    pub name: &'static str,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -30,7 +39,8 @@ pub struct User {
     pub email: Option<String>,
     pub name: Option<String>,
     pub groups: Vec<String>,
-    /// "session" (browser login) or "bearer" (Authorization header).
+    /// "session" (browser login), "bearer" (Authorization header) or
+    /// "introspection" (an enrolment token the issuer vouched for).
     pub via: &'static str,
 }
 
@@ -43,6 +53,7 @@ impl Principal {
                 Some(e) => format!("user:{} ({e})", u.sub),
                 None => format!("user:{}", u.sub),
             },
+            Principal::Service(s) => format!("service:{}", s.name),
             Principal::Anonymous => "anonymous".into(),
         }
     }

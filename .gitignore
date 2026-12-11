@@ -59,3 +59,8 @@ letsencrypt
 *.sw[po]
 # Rust
 /target/
+
+# Nix build outputs and editor settings
+/result
+/result-*
+.idea/

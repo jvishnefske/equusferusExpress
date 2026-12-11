@@ -29,6 +29,13 @@ pub struct App {
     pub trust: crate::tls::Trust,
     /// Where SenML readings are exported (otlp.rs), if configured.
     pub otlp: Option<crate::otlp::Exporter>,
+    /// The certificate request list and the event journal (store.rs).
+    pub requests: crate::store::Requests,
+    pub journal: crate::store::Journal,
+    /// Enrolment's rate limiter and signing queue (enroll.rs).
+    pub enroll: crate::enroll::Enroll,
+    /// For the broker's monitoring port.
+    pub http: reqwest::Client,
 }
 
 pub type AppState = Arc<App>;
@@ -79,6 +86,84 @@ pub fn client_ip(conn: &ConnInfo, headers: &axum::http::HeaderMap) -> std::net::
         }
     }
     conn.peer.ip()
+}
+
+/// The client's address for rate limiting: the TCP peer, unless the peer
+/// is the mTLS proxy or listed in EQUUS_TRUSTED_PROXY; then it is the
+/// rightmost X-Forwarded-For entry, the one that proxy added. A header
+/// from anyone else is ignored, so a client cannot pick its own address.
+pub fn rate_address(app: &App, conn: &ConnInfo, headers: &axum::http::HeaderMap) -> std::net::IpAddr {
+    let peer = match conn.peer.ip() {
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(std::net::IpAddr::V6(v6)),
+        v4 => v4,
+    };
+    if conn.proxy.is_none() && !app.cfg.console.trusted_proxy.iter().any(|c| c.contains(peer)) {
+        return peer;
+    }
+    headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .last()
+        .and_then(|ip| ip.trim().trim_start_matches("::ffff:").parse().ok())
+        .unwrap_or(peer)
+}
+
+/// Compares without stopping at the first difference.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// The console's own answer shape, `{"error": "<what went wrong>"}`: what
+/// `mwctl enroll` and the certificate signer read.
+#[derive(Debug)]
+pub struct Refusal(pub StatusCode, pub String);
+
+impl Refusal {
+    pub fn new(status: StatusCode, msg: impl Into<String>) -> Refusal {
+        Refusal(status, msg.into())
+    }
+}
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        let mut r = (self.0, Json(json!({"error": self.1}))).into_response();
+        r.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+        if self.0 == StatusCode::TOO_MANY_REQUESTS {
+            r.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from_static("60"));
+        }
+        r
+    }
+}
+
+/// A JSON answer no cache may keep.
+pub fn no_store(v: serde_json::Value) -> Response {
+    ([(header::CACHE_CONTROL, "no-store")], Json(v)).into_response()
+}
+
+impl From<crate::store::StoreError> for Refusal {
+    fn from(e: crate::store::StoreError) -> Refusal {
+        tracing::error!("{e}");
+        Refusal(StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
+    }
+}
+
+impl From<ApiError> for Refusal {
+    fn from(e: ApiError) -> Refusal {
+        match e {
+            ApiError::Unauthenticated => Refusal(StatusCode::UNAUTHORIZED, "login required".into()),
+            ApiError::Forbidden(m) => Refusal(StatusCode::FORBIDDEN, m),
+            ApiError::BadRequest(m) => Refusal(StatusCode::BAD_REQUEST, m),
+            ApiError::NotFound(m) => Refusal(StatusCode::NOT_FOUND, m),
+            ApiError::Unavailable(m) => Refusal(StatusCode::SERVICE_UNAVAILABLE, m),
+            ApiError::Internal(m) => {
+                tracing::error!("{m}");
+                Refusal(StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
+            }
+            ApiError::Dom(s, _, m) => Refusal(s, m),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -135,8 +220,23 @@ impl App {
         self.check(p, Action::Role, role)
     }
 
+    /// Which service a bearer token belongs to, if it is one of ours.
+    /// Every configured token is compared, each in constant time.
+    pub fn service_of(&self, token: &str) -> Option<&'static str> {
+        let c = &self.cfg.console;
+        let mut found = None;
+        for (name, expected) in [("signer", &c.signer_token), ("metrics", &c.metrics_token)] {
+            if let Some(e) = expected {
+                if constant_time_eq(token.as_bytes(), e.as_bytes()) {
+                    found = Some(name);
+                }
+            }
+        }
+        found
+    }
+
     /// The scheme://host[:port] browsers send as Origin.
-    fn origin(&self) -> Option<String> {
+    pub fn origin(&self) -> Option<String> {
         self.cfg.public_url.as_ref().map(|u| u.origin().ascii_serialization())
     }
 }
@@ -210,14 +310,30 @@ impl FromRequestParts<AppState> for Principal {
                 }
             }
         }
-        let Some(oidc) = &app.oidc else { return Ok(Principal::Anonymous) };
-        // 2. A bearer token.
-        if let Some(auth) = parts.headers.get(header::AUTHORIZATION) {
-            let auth = auth.to_str().map_err(|_| ApiError::Unauthenticated)?;
-            let token = auth
-                .strip_prefix("Bearer ")
-                .or_else(|| auth.strip_prefix("bearer "))
-                .ok_or(ApiError::Unauthenticated)?;
+        // 2. A bearer token: one of this server's own (a service), or the
+        //    issuer's (a person or tool).
+        let bearer = match parts.headers.get(header::AUTHORIZATION) {
+            Some(auth) => {
+                let auth = auth.to_str().map_err(|_| ApiError::Unauthenticated)?;
+                Some(
+                    auth.strip_prefix("Bearer ")
+                        .or_else(|| auth.strip_prefix("bearer "))
+                        .ok_or(ApiError::Unauthenticated)?
+                        .trim()
+                        .to_string(),
+                )
+            }
+            None => None,
+        };
+        if let Some(token) = &bearer {
+            if let Some(name) = app.service_of(token) {
+                return Ok(Principal::Service(crate::identity::Service { name }));
+            }
+        }
+        let Some(oidc) = &app.oidc else {
+            return if bearer.is_some() { Err(ApiError::Unauthenticated) } else { Ok(Principal::Anonymous) };
+        };
+        if let Some(token) = &bearer {
             return match oidc.bearer(token.trim()).await {
                 Ok(u) => Ok(Principal::User(u)),
                 Err(e) => {
