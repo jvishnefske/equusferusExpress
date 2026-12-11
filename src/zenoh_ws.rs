@@ -53,39 +53,18 @@ const MAX_GET_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 enum Req {
-    Put {
-        id: Option<u64>,
-        key: String,
-        value: String,
-        encoding: Option<String>,
-    },
-    Delete {
-        id: Option<u64>,
-        key: String,
-    },
-    Subscribe {
-        id: u64,
-        key: String,
-    },
-    Unsubscribe {
-        id: u64,
-    },
-    Get {
-        id: u64,
-        key: String,
-        timeout_ms: Option<u64>,
-    },
+    Put { id: Option<u64>, key: String, value: String, encoding: Option<String> },
+    Delete { id: Option<u64>, key: String },
+    Subscribe { id: u64, key: String },
+    Unsubscribe { id: u64 },
+    Get { id: u64, key: String, timeout_ms: Option<u64> },
 }
 
 pub async fn handler(State(app): State<AppState>, p: Principal, req: Request) -> Result<Response, ApiError> {
     if matches!(p, Principal::Anonymous) {
         return Err(ApiError::Unauthenticated);
     }
-    let session = app
-        .zenoh
-        .get()
-        .cloned()
-        .ok_or_else(|| ApiError::Unavailable("not connected to zenohd".into()))?;
+    let session = app.zenoh.get().cloned().ok_or_else(|| ApiError::Unavailable("not connected to zenohd".into()))?;
     tracing::info!(who = %p.label(), "zenoh websocket");
     ws::upgrade(req, move |ws| run(app, p, session, ws))
 }

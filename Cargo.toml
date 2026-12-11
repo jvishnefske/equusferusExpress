@@ -12,9 +12,9 @@ path = "src/main.rs"
 
 [dependencies]
 # The key custody trait (SecureChip); this server is a PKCS#11 backend of it.
-middleware = { git = "https://github.com/jvishnefske/middleware", rev = "b14b22cf95d6e2eb7b701c1b16462b339b47672d", default-features = false, features = ["secure-chip"] }
+middleware = { git = "https://github.com/jvishnefske/middleware", rev = "59cd522b3e606d1f82088dda8a507af49bf073a3", default-features = false, features = ["secure-chip"] }
 
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "fs", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "fs", "signal", "process"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "query", "tokio"] }
 hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "service"] }

@@ -17,10 +17,7 @@ pub type Ws = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
 pub const MAX_MESSAGE: usize = 1 << 20;
 
 fn has_token(h: &HeaderMap, name: header::HeaderName, token: &str) -> bool {
-    h.get_all(name)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
+    h.get_all(name).iter().filter_map(|v| v.to_str().ok()).any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
 }
 
 pub fn config() -> WebSocketConfig {
@@ -41,9 +38,7 @@ where
     if h.get(header::SEC_WEBSOCKET_VERSION).and_then(|v| v.to_str().ok()) != Some("13") {
         return Err(ApiError::BadRequest("Sec-WebSocket-Version must be 13".into()));
     }
-    let key = h
-        .get(header::SEC_WEBSOCKET_KEY)
-        .ok_or_else(|| ApiError::BadRequest("no Sec-WebSocket-Key".into()))?;
+    let key = h.get(header::SEC_WEBSOCKET_KEY).ok_or_else(|| ApiError::BadRequest("no Sec-WebSocket-Key".into()))?;
     let accept = derive_accept_key(key.as_bytes());
     let on_upgrade = req
         .extensions_mut()

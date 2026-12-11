@@ -2,7 +2,7 @@
 # so put it on the network directly, or behind a TCP/TLS passthrough; a proxy
 # that terminates TLS would hide the devices' client certificates.
 
-FROM rust:1-bookworm AS build
+FROM rust:1.95-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src

@@ -118,8 +118,7 @@ impl Pkcs11Chip {
                 break;
             }
         }
-        let slot = free
-            .ok_or_else(|| KeyError::Token(format!("no token labelled {label:?} and no free slot to initialise one")))?;
+        let slot = free.ok_or_else(|| KeyError::Token(format!("no token labelled {label:?} and no free slot to initialise one")))?;
         let so = AuthPin::new(so_pin.to_string());
         ctx.init_token(slot, &so, label).map_err(|e| ck("C_InitToken", e))?;
         let session = ctx.open_rw_session(slot).map_err(|e| ck("C_OpenSession", e))?;
@@ -166,10 +165,7 @@ impl SecureChip for Pkcs11Chip {
 
     fn generate_key(&mut self, slot: Slot) -> Result<(), KeyError> {
         let label = Self::label(slot);
-        let used = self
-            .session
-            .find_objects(&[Attribute::Label(label.clone().into())])
-            .map_err(|e| ck("C_FindObjects", e))?;
+        let used = self.session.find_objects(&[Attribute::Label(label.clone().into())]).map_err(|e| ck("C_FindObjects", e))?;
         if !used.is_empty() {
             return Err(KeyError::Exists(slot.0));
         }
@@ -190,9 +186,7 @@ impl SecureChip for Pkcs11Chip {
             Attribute::Label(label.into()),
             Attribute::Id(id),
         ];
-        self.session
-            .generate_key_pair(&Mechanism::EccKeyPairGen, &public, &private)
-            .map_err(|e| ck("C_GenerateKeyPair", e))?;
+        self.session.generate_key_pair(&Mechanism::EccKeyPairGen, &public, &private).map_err(|e| ck("C_GenerateKeyPair", e))?;
         Ok(())
     }
 
@@ -225,18 +219,13 @@ impl SecureChip for Pkcs11Chip {
         let h = self.find(ObjectClass::PRIVATE_KEY, slot)?.ok_or(KeyError::NoKey(slot.0))?;
         let digest = Sha256::digest(message);
         let sig = self.session.sign(&Mechanism::Ecdsa, h, &digest).map_err(|e| ck("C_Sign", e))?;
-        sig.as_slice()
-            .try_into()
-            .map_err(|_| KeyError::Token(format!("C_Sign returned {} bytes, not r||s", sig.len())))
+        sig.as_slice().try_into().map_err(|_| KeyError::Token(format!("C_Sign returned {} bytes, not r||s", sig.len())))
     }
 }
 
 impl Inventory for Pkcs11Chip {
     fn slots_in_use(&mut self) -> Result<Vec<u8>, KeyError> {
-        let objs = self
-            .session
-            .find_objects(&[Attribute::Class(ObjectClass::PRIVATE_KEY)])
-            .map_err(|e| ck("C_FindObjects", e))?;
+        let objs = self.session.find_objects(&[Attribute::Class(ObjectClass::PRIVATE_KEY)]).map_err(|e| ck("C_FindObjects", e))?;
         let mut slots = Vec::new();
         for o in objs {
             let attrs = self.session.get_attributes(o, &[AttributeType::Label]).map_err(|e| ck("C_GetAttributeValue", e))?;

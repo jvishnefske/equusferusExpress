@@ -19,7 +19,7 @@ const SUBTLE_JS: &str = include_str!("../static/subtle-remote.js");
 
 pub async fn page(State(app): State<AppState>, p: Principal) -> Result<Response, ApiError> {
     if matches!(p, Principal::Anonymous) && app.oidc.is_some() {
-        return Ok(Redirect::to("/auth/login?next=/admin").into_response());
+        return Ok(Redirect::to("/login?next=/admin").into_response());
     }
     app.role(&p, "admin")?;
     let mut r = Html(ADMIN_HTML).into_response();
@@ -78,6 +78,12 @@ pub async fn audit(State(app): State<AppState>, p: Principal, Query(q): Query<Li
     Ok(Json(json!({"entries": entries, "allowed": allowed, "denied": denied})))
 }
 
+/// The newest lines of the event journal (audit.log), newest first.
+pub async fn journal(State(app): State<AppState>, p: Principal, Query(q): Query<Limit>) -> Result<Json<Value>, ApiError> {
+    app.role(&p, "admin")?;
+    Ok(Json(json!({"entries": app.journal.recent(q.limit.unwrap_or(200).min(500))})))
+}
+
 // --- sign-in ---------------------------------------------------------------
 
 #[derive(Deserialize)]
@@ -99,47 +105,111 @@ pub struct Callback {
     code: Option<String>,
     state: Option<String>,
     error: Option<String>,
-    error_description: Option<String>,
+}
+
+/// A plain-text answer to a callback. Every callback outcome clears the
+/// one-time login cookie.
+fn login_page(status: u16, text: &str) -> Response {
+    let mut r = (
+        StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CACHE_CONTROL, "no-store")],
+        format!("{text}\n"),
+    )
+        .into_response();
+    clear_login_cookie(&mut r);
+    r
+}
+
+fn clear_login_cookie(r: &mut Response) {
+    r.headers_mut().append(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&format!("{LOGIN_COOKIE}=; Path=/auth; Max-Age=0; HttpOnly; Secure; SameSite=Lax")).unwrap(),
+    );
 }
 
 pub async fn callback(State(app): State<AppState>, Query(q): Query<Callback>, req: Request) -> Result<Response, ApiError> {
     let binding = cookie(&req.into_parts().0, LOGIN_COOKIE);
     let oidc = app.oidc.as_ref().ok_or_else(|| ApiError::NotFound("sign-in is not configured".into()))?;
-    if let Some(e) = q.error {
-        return Err(ApiError::Forbidden(format!("sign-in refused: {e} {}", q.error_description.unwrap_or_default())));
+    if let Some(e) = &q.error {
+        // The provider would not issue a code at all. With no code there is
+        // nothing to exchange, so the state is not a gate here: a forged
+        // error redirect shows this page and nothing else. Anyone can send
+        // one, so it goes to the server log only, never the journal.
+        let (status, text, code) = crate::oidc::provider_refusal(e);
+        let matched = match oidc.login_matches(q.state.as_deref(), binding.as_deref()) {
+            None => "missing",
+            Some(true) => "matched",
+            Some(false) => "did not match",
+        };
+        tracing::warn!("login refused by the identity provider: {code} (state {matched})");
+        return Ok(login_page(status, &text));
     }
     let (Some(code), Some(state)) = (q.code, q.state) else {
-        return Err(ApiError::BadRequest("missing code or state".into()));
+        return Ok(login_page(400, "Invalid login state. Start again at /login."));
     };
-    let (id, next, life) = oidc.callback(&code, &state, binding.as_deref()).await.map_err(|e| {
-        tracing::info!("sign-in failed: {e}");
-        ApiError::Forbidden(format!("sign-in failed: {e}"))
-    })?;
-    let cookie = format!(
-        "{SESSION_COOKIE}={id}; Path=/; Max-Age={}; HttpOnly; Secure; SameSite=Lax",
-        life.as_secs()
-    );
+    let (id, next, life, user) = match oidc.callback(&code, &state, binding.as_deref()).await {
+        Ok(x) => x,
+        Err(crate::oidc::LoginError::State(why)) => {
+            tracing::info!("sign-in refused: {why}");
+            return Ok(login_page(400, "Invalid login state. Start again at /login."));
+        }
+        Err(crate::oidc::LoginError::Exchange(why)) => {
+            tracing::error!("sign-in failed: {why}");
+            return Ok(login_page(502, "Could not complete login with the identity provider."));
+        }
+        Err(crate::oidc::LoginError::Token(why)) => {
+            tracing::info!("sign-in refused: {why}");
+            app.journal.record("unknown", "login_rejected", json!({"reason": why}));
+            return Ok(login_page(403, "The sign-in provider returned an ID token that does not match this login."));
+        }
+    };
+    let p = Principal::User(user);
+    app.journal.record(&crate::certs::who(&p), "login", json!({}));
+    let cookie = format!("{SESSION_COOKIE}={id}; Path=/; Max-Age={}; HttpOnly; Secure; SameSite=Lax", life.as_secs());
     let mut r = Redirect::to(&next).into_response();
     r.headers_mut().append(header::SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
-    r.headers_mut().append(
-        header::SET_COOKIE,
-        HeaderValue::from_str(&format!("{LOGIN_COOKIE}=; Path=/auth; Max-Age=0; HttpOnly; Secure; SameSite=Lax")).unwrap(),
-    );
+    clear_login_cookie(&mut r);
     Ok(r)
 }
 
+/// Signing out is a POST from this server's own page: a link, or a form on
+/// another site, must not sign anyone out.
 pub async fn logout(State(app): State<AppState>, req: Request) -> Response {
     let (parts, _) = req.into_parts();
-    let to = match &app.oidc {
-        Some(o) => o.logout(session_cookie(&parts).as_deref()),
-        None => "/".into(),
-    };
-    let mut r = Redirect::to(&to).into_response();
+    let origin = parts.headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()).map(str::to_string);
+    if origin.is_none() || origin != app.origin() {
+        return (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/plain")], "bad origin\n").into_response();
+    }
+    if let Some(o) = &app.oidc {
+        o.logout(session_cookie(&parts).as_deref());
+    }
+    let mut r = Redirect::to("/auth/signed-out").into_response();
     r.headers_mut().insert(
         header::SET_COOKIE,
         HeaderValue::from_str(&format!("{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax")).unwrap(),
     );
     r
+}
+
+pub async fn logout_needs_post() -> Response {
+    (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST"), (header::CONTENT_TYPE, "text/plain")], "use POST\n").into_response()
+}
+
+/// Where a browser lands after signing out here. The session at the
+/// identity provider is a separate one; the page links to its sign-out
+/// when the provider offers it.
+pub async fn signed_out(State(app): State<AppState>) -> Html<String> {
+    let provider = app
+        .oidc
+        .as_ref()
+        .and_then(|o| o.provider_logout_url())
+        .map(|u| format!("<p><a href=\"{}\">Sign out of the identity provider too</a></p>", u.replace('&', "&amp;").replace('"', "&quot;")))
+        .unwrap_or_default();
+    Html(format!(
+        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>Signed out</title><link rel=\"stylesheet\" href=\"/static/admin.css\"><main><h1>Signed out</h1>\
+         <p><a href=\"/login\">Sign in again</a></p>{provider}</main></html>"
+    ))
 }
 
 pub async fn me(p: Principal) -> Json<Value> {
@@ -169,26 +239,37 @@ pub async fn health() -> Json<Value> {
     Json(json!({"status": "healthy", "timestamp": rfc3339(now)}))
 }
 
+pub async fn healthz() -> &'static str {
+    "ok\n"
+}
+
 pub async fn root() -> Redirect {
     Redirect::to("/admin")
 }
 
+/// The content security policy: scripts and styles only from this server,
+/// no framing of it, and frames in it only from the Grafana the page
+/// embeds panels of (EQUUS_GRAFANA_URL), if any.
+pub fn content_security_policy(grafana: Option<&url::Url>) -> String {
+    let frames = grafana.map(|u| u.origin().ascii_serialization()).unwrap_or_else(|| "'none'".into());
+    format!(
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src {frames}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    )
+}
+
 /// Headers on every answer: no framing, no sniffing, no referrer, scripts
 /// only from this server, and HTTPS remembered.
-pub async fn security_headers(mut r: Response) -> Response {
+pub fn security_headers(mut r: Response, csp: &HeaderValue) -> Response {
     let h = r.headers_mut();
     for (k, v) in [
         (header::STRICT_TRANSPORT_SECURITY, "max-age=31536000"),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (header::REFERRER_POLICY, "no-referrer"),
         (header::X_FRAME_OPTIONS, "DENY"),
-        (
-            header::CONTENT_SECURITY_POLICY,
-            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
-        ),
     ] {
         h.entry(k).or_insert(HeaderValue::from_static(v));
     }
+    h.entry(header::CONTENT_SECURITY_POLICY).or_insert(csp.clone());
     r
 }
 

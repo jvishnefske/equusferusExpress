@@ -55,11 +55,16 @@ fn key_err(e: KeyError) -> ApiError {
 
 /// base64url, padded or not; standard base64 also taken.
 pub fn b64(s: &str) -> Result<Vec<u8>, ApiError> {
-    let s: String = s.trim().trim_end_matches('=').chars().map(|c| match c {
-        '+' => '-',
-        '/' => '_',
-        c => c,
-    }).collect();
+    let s: String = s
+        .trim()
+        .trim_end_matches('=')
+        .chars()
+        .map(|c| match c {
+            '+' => '-',
+            '/' => '_',
+            c => c,
+        })
+        .collect();
     URL_SAFE_NO_PAD.decode(s).map_err(|_| data_error("not base64url"))
 }
 
@@ -159,19 +164,12 @@ pub struct GenerateKey {
     key_usages: Vec<String>,
 }
 
-pub async fn generate_key(
-    State(app): State<AppState>,
-    p: Principal,
-    Json(r): Json<GenerateKey>,
-) -> Result<Json<Value>, ApiError> {
+pub async fn generate_key(State(app): State<AppState>, p: Principal, Json(r): Json<GenerateKey>) -> Result<Json<Value>, ApiError> {
     app.role(&p, "keys-admin")?;
     let name = alg_name(&r.algorithm).unwrap_or("");
     let curve = r.algorithm.get("namedCurve").and_then(Value::as_str);
     if !name.eq_ignore_ascii_case("ECDSA") || curve != Some("P-256") {
-        return Err(not_supported(format!(
-            "{name} {} is not offered: the token makes ECDSA P-256 keys",
-            curve.unwrap_or("")
-        )));
+        return Err(not_supported(format!("{name} {} is not offered: the token makes ECDSA P-256 keys", curve.unwrap_or(""))));
     }
     if r.extractable {
         return Err(not_supported("extractable keys are not offered: private keys stay in the token (use extractable: false)"));
@@ -359,13 +357,10 @@ pub async fn csr(State(app): State<AppState>, p: Principal, Json(r): Json<Csr>) 
         .keys
         .run(move |c| {
             let compressed = c.public_key(slot)?;
-            let point = p256::PublicKey::from_sec1_bytes(&compressed)
-                .map_err(|_| KeyError::Token("bad public key".into()))?;
+            let point = p256::PublicKey::from_sec1_bytes(&compressed).map_err(|_| KeyError::Token("bad public key".into()))?;
             let point = p256::EncodedPoint::from(point).as_bytes().to_vec();
             let signer = TokenSigner { chip: RefCell::new(c), slot, point };
-            let req = params
-                .serialize_request(&signer)
-                .map_err(|e| KeyError::Token(format!("CSR: {e}")))?;
+            let req = params.serialize_request(&signer).map_err(|e| KeyError::Token(format!("CSR: {e}")))?;
             req.pem().map_err(|e| KeyError::Token(format!("CSR: {e}")))
         })
         .await

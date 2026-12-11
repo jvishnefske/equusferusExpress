@@ -90,9 +90,8 @@ pub async fn admin_latest(State(app): State<AppState>, p: Principal) -> Result<J
     let rows = app
         .db
         .run(|c| {
-            let mut q = c.prepare(
-                "SELECT device_id, name, quantity, unit, value, time_ms FROM sensor_latest ORDER BY device_id, quantity, name",
-            )?;
+            let mut q =
+                c.prepare("SELECT device_id, name, quantity, unit, value, time_ms FROM sensor_latest ORDER BY device_id, quantity, name")?;
             let rows = q.query_map([], |r| {
                 Ok(json!({
                     "device_id": r.get::<_, String>(0)?,

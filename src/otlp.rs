@@ -84,10 +84,7 @@ pub fn parse_headers(s: &str) -> Result<Vec<(String, String)>, String> {
 
 /// `equus.sensor.<quantity>`, the quantity kept to letters, digits and `_`.
 pub fn metric_name(quantity: &str) -> String {
-    let q: String = quantity
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c.to_ascii_lowercase() } else { '_' })
-        .collect();
+    let q: String = quantity.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c.to_ascii_lowercase() } else { '_' }).collect();
     format!("equus.sensor.{}", if q.is_empty() { "value".into() } else { q })
 }
 
@@ -151,11 +148,8 @@ impl Exporter {
             value.set_sensitive(true);
             headers.insert(name, value);
         }
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .default_headers(headers)
-            .build()
-            .map_err(|e| e.to_string())?;
+        let http =
+            reqwest::Client::builder().timeout(Duration::from_secs(10)).default_headers(headers).build().map_err(|e| e.to_string())?;
         let (tx, rx) = mpsc::channel(QUEUE);
         let stats = Arc::new(ExportStats::default());
         tokio::spawn(run(rx, http, cfg.url.clone(), stats.clone()));
@@ -190,12 +184,7 @@ async fn run(mut rx: mpsc::Receiver<Point>, http: reqwest::Client, url: url::Url
         let mut delay = Duration::from_millis(500);
         let mut sent = false;
         for attempt in 1..=ATTEMPTS {
-            let r = http
-                .post(url.clone())
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(body.clone())
-                .send()
-                .await;
+            let r = http.post(url.clone()).header(reqwest::header::CONTENT_TYPE, "application/json").body(body.clone()).send().await;
             match r {
                 Ok(resp) if resp.status().is_success() => {
                     sent = true;
@@ -242,7 +231,12 @@ mod tests {
     #[test]
     fn readings_encode_as_otlp_json_gauges_and_sums() {
         let v = encode(
-            &[point("temperature", "Cel", 21.5, false), point("humidity", "%RH", 41.0, false), point("temperature", "Cel", 21.6, false), point("energy", "J", 9.0, true)],
+            &[
+                point("temperature", "Cel", 21.5, false),
+                point("humidity", "%RH", 41.0, false),
+                point("temperature", "Cel", 21.6, false),
+                point("energy", "J", 9.0, true),
+            ],
             "0.2.0",
         );
         let rm = &v["resourceMetrics"][0];

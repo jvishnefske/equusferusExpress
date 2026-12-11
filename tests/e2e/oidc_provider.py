@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """A test-only OpenID Connect provider for tests/e2e: discovery, JWKS,
-authorization code with PKCE (S256), and ES256 JWTs. Everyone who reaches
+authorization code with PKCE (S256), ES256 JWTs and token introspection. Everyone who reaches
 /authorize is signed in at once as the user named by ?login_hint= (default
 "admin"). Never run it anywhere but a test.
 
     oidc_provider.py --port 18081
-    GET /issue?user=reader   an access token for that user (test shortcut)
+    GET /issue?user=reader   an access token for that user (test shortcut;
+                             &aud= and &azp= set those claims)
+    GET /revoke?token=...    introspection then calls that token inactive
 """
 import argparse
 import base64
@@ -27,6 +29,8 @@ USERS = {
 KEY = ec.generate_private_key(ec.SECP256R1())
 KID = "e2e-1"
 CODES = {}
+ISSUED = {}  # access token -> its claims, for /introspect
+CLIENT = ("equus-admin", "e2e-client-secret")  # the confidential client that may introspect
 
 
 def b64u(b):
@@ -70,6 +74,7 @@ class H(BaseHTTPRequestHandler):
                 "token_endpoint": ISSUER + "/token",
                 "jwks_uri": ISSUER + "/jwks",
                 "end_session_endpoint": ISSUER + "/logout",
+                "introspection_endpoint": ISSUER + "/introspect",
                 "code_challenge_methods_supported": ["S256"],
                 "id_token_signing_alg_values_supported": ["ES256"],
             })
@@ -90,12 +95,25 @@ class H(BaseHTTPRequestHandler):
             self.end_headers()
             return
         if u.path == "/issue":
-            return self.send_json(200, {"access_token": jwt(claims_for(q.get("user", "admin"), q.get("aud", "equus")))})
+            extra = {"azp": q["azp"]} if "azp" in q else {}
+            claims = claims_for(q.get("user", "admin"), q.get("aud", "equus"), **extra)
+            token = jwt(claims)
+            ISSUED[token] = claims
+            return self.send_json(200, {"access_token": token})
+        if u.path == "/revoke":  # test shortcut: the token's session ends
+            ISSUED.pop(q.get("token", ""), None)
+            return self.send_json(200, {})
         self.send_json(404, {"error": "not_found"})
 
     def do_POST(self):  # noqa: N802
         n = int(self.headers.get("content-length", 0))
         f = {k: v[0] for k, v in parse_qs(self.rfile.read(n).decode()).items()}
+        if urlparse(self.path).path == "/introspect":  # RFC 7662
+            want = "Basic " + base64.b64encode(":".join(CLIENT).encode()).decode()
+            if self.headers.get("authorization") != want:
+                return self.send_json(401, {"error": "invalid_client"})
+            claims = ISSUED.get(f.get("token", ""))
+            return self.send_json(200, {"active": True, **claims} if claims else {"active": False})
         if urlparse(self.path).path != "/token" or f.get("grant_type") != "authorization_code":
             return self.send_json(400, {"error": "unsupported_grant_type"})
         c = CODES.pop(f.get("code", ""), None)

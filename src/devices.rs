@@ -77,17 +77,13 @@ impl Db {
         // WAL with synchronous=NORMAL: a commit does not wait for fsync (the
         // checkpoint does), so a slow disk cannot stall a request; a crash
         // keeps the database consistent and may lose the last few rows.
-        c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=OFF;")
-            .map_err(|e| e.to_string())?;
+        c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=OFF;").map_err(|e| e.to_string())?;
         c.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
         c.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
         Ok(Db(Arc::new(Mutex::new(c))))
     }
 
-    pub async fn run<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
-    ) -> Result<T, ApiError> {
+    pub async fn run<T: Send + 'static>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static) -> Result<T, ApiError> {
         let c = self.0.clone();
         tokio::task::spawn_blocking(move || f(&c.lock().unwrap_or_else(|p| p.into_inner())))
             .await
@@ -112,16 +108,15 @@ pub(crate) fn device(app: &AppState, p: &Principal) -> Result<Device, ApiError> 
             Ok(d.clone())
         }
         Principal::Anonymous => Err(ApiError::Unauthenticated),
-        Principal::User(_) => Err(ApiError::Forbidden("this is the device API: present a device certificate".into())),
+        Principal::User(_) | Principal::Service(_) => {
+            Err(ApiError::Forbidden("this is the device API: present a device certificate".into()))
+        }
     }
 }
 
 fn same_device(claimed: Option<&str>, d: &Device) -> Result<(), ApiError> {
     match claimed {
-        Some(c) if c != d.id => Err(ApiError::Forbidden(format!(
-            "device_id {c:?} does not match the certificate's {:?}",
-            d.id
-        ))),
+        Some(c) if c != d.id => Err(ApiError::Forbidden(format!("device_id {c:?} does not match the certificate's {:?}", d.id))),
         _ => Ok(()),
     }
 }
@@ -177,19 +172,15 @@ pub async fn info(State(app): State<AppState>, p: Principal) -> Result<Json<Valu
     let row = app
         .db
         .run(move |c| {
-            c.query_row(
-                "SELECT device_id, first_seen, last_seen, status, ip_address FROM devices WHERE device_id = ?1",
-                params![id],
-                |r| {
-                    Ok(json!({
-                        "device_id": r.get::<_, String>(0)?,
-                        "first_seen": r.get::<_, Option<String>>(1)?,
-                        "last_seen": r.get::<_, Option<String>>(2)?,
-                        "status": r.get::<_, Option<String>>(3)?,
-                        "ip_address": r.get::<_, Option<String>>(4)?,
-                    }))
-                },
-            )
+            c.query_row("SELECT device_id, first_seen, last_seen, status, ip_address FROM devices WHERE device_id = ?1", params![id], |r| {
+                Ok(json!({
+                    "device_id": r.get::<_, String>(0)?,
+                    "first_seen": r.get::<_, Option<String>>(1)?,
+                    "last_seen": r.get::<_, Option<String>>(2)?,
+                    "status": r.get::<_, Option<String>>(3)?,
+                    "ip_address": r.get::<_, Option<String>>(4)?,
+                }))
+            })
             .optional()
         })
         .await?;
@@ -210,21 +201,14 @@ pub struct Telemetry {
     data: Value,
 }
 
-pub async fn telemetry(
-    State(app): State<AppState>,
-    p: Principal,
-    Json(t): Json<Telemetry>,
-) -> Result<Json<Value>, ApiError> {
+pub async fn telemetry(State(app): State<AppState>, p: Principal, Json(t): Json<Telemetry>) -> Result<Json<Value>, ApiError> {
     let d = device(&app, &p)?;
     same_device(t.device_id.as_deref(), &d)?;
     let (id, ts, data) = (d.id.clone(), ts_text(&t.timestamp), t.data.to_string());
     app.db
         .run(move |c| {
             c.execute("INSERT INTO telemetry (device_id, timestamp, data) VALUES (?1, ?2, ?3)", params![id, ts, data])?;
-            c.execute(
-                "UPDATE devices SET last_seen = CURRENT_TIMESTAMP, status = 'online' WHERE device_id = ?1",
-                params![id],
-            )
+            c.execute("UPDATE devices SET last_seen = CURRENT_TIMESTAMP, status = 'online' WHERE device_id = ?1", params![id])
         })
         .await?;
     Ok(Json(json!({"status": "success", "message": "Telemetry received"})))
@@ -258,10 +242,7 @@ pub async fn status(State(app): State<AppState>, p: Principal, Json(s): Json<Sta
                 "INSERT INTO device_status (device_id, status, timestamp, details) VALUES (?1, ?2, ?3, ?4)",
                 params![id, st, ts, details],
             )?;
-            c.execute(
-                "UPDATE devices SET status = ?1, last_seen = CURRENT_TIMESTAMP WHERE device_id = ?2",
-                params![st, id],
-            )
+            c.execute("UPDATE devices SET status = ?1, last_seen = CURRENT_TIMESTAMP WHERE device_id = ?2", params![st, id])
         })
         .await?;
     Ok(Json(json!({"status": "success", "message": "Status updated"})))
@@ -274,9 +255,7 @@ pub async fn config(State(app): State<AppState>, p: Principal, Path(id): Path<St
     }
     let row: Option<String> = app
         .db
-        .run(move |c| {
-            c.query_row("SELECT config FROM device_config WHERE device_id = ?1", params![id], |r| r.get(0)).optional()
-        })
+        .run(move |c| c.query_row("SELECT config FROM device_config WHERE device_id = ?1", params![id], |r| r.get(0)).optional())
         .await?;
     let config = match row {
         Some(text) => serde_json::from_str(&text).map_err(|e| ApiError::Internal(format!("stored config: {e}")))?,
@@ -290,9 +269,8 @@ pub async fn admin_devices(State(app): State<AppState>, p: Principal) -> Result<
     let devices = app
         .db
         .run(|c| {
-            let mut q = c.prepare(
-                "SELECT device_id, first_seen, last_seen, status, ip_address, device_info FROM devices ORDER BY last_seen DESC",
-            )?;
+            let mut q =
+                c.prepare("SELECT device_id, first_seen, last_seen, status, ip_address, device_info FROM devices ORDER BY last_seen DESC")?;
             let rows = q.query_map([], |r| {
                 let info: Option<String> = r.get(5)?;
                 Ok(json!({

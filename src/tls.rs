@@ -34,9 +34,8 @@ use tower::ServiceExt;
 
 fn pem_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
     let f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let certs: Vec<_> = rustls_pemfile::certs(&mut BufReader::new(f))
-        .collect::<Result<_, _>>()
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let certs: Vec<_> =
+        rustls_pemfile::certs(&mut BufReader::new(f)).collect::<Result<_, _>>().map_err(|e| format!("{}: {e}", path.display()))?;
     if certs.is_empty() {
         return Err(format!("{}: no certificates", path.display()));
     }
@@ -125,9 +124,7 @@ pub fn forwarded_chain(value: &str) -> Result<Vec<CertificateDer<'static>>, Stri
         if b64.is_empty() {
             continue;
         }
-        let der = base64::engine::general_purpose::STANDARD
-            .decode(&b64)
-            .map_err(|_| "forwarded certificate is not base64".to_string())?;
+        let der = base64::engine::general_purpose::STANDARD.decode(&b64).map_err(|_| "forwarded certificate is not base64".to_string())?;
         out.push(CertificateDer::from(der));
         if out.len() > MAX_CHAIN {
             return Err(format!("forwarded chain longer than {MAX_CHAIN}"));
@@ -163,8 +160,7 @@ pub fn forwarded_device(trust: &Trust, value: &str) -> Result<Device, String> {
     let v = trust.devices.as_ref().ok_or("no EQUUS_CLIENT_CA to check forwarded certificates against")?;
     let chain = forwarded_chain(value)?;
     let (leaf, rest) = chain.split_first().unwrap();
-    v.verify_client_cert(leaf, rest, UnixTime::now())
-        .map_err(|e| format!("forwarded certificate: {e}"))?;
+    v.verify_client_cert(leaf, rest, UnixTime::now()).map_err(|e| format!("forwarded certificate: {e}"))?;
     device_identity(leaf.as_ref())
 }
 
@@ -180,9 +176,7 @@ pub fn server_config(
         .map_err(|e| format!("{}: {e}", key.display()))?
         .ok_or_else(|| format!("{}: no private key", key.display()))?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let builder = ServerConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
-        .map_err(|e| e.to_string())?;
+    let builder = ServerConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions().map_err(|e| e.to_string())?;
     if proxy.is_some() && client_ca.is_none() {
         return Err("EQUUS_PROXY_CA needs EQUUS_CLIENT_CA: forwarded device certificates are checked against it".into());
     }
@@ -204,11 +198,7 @@ pub fn server_config(
         roots(ca, &mut any)?;
         trust.proxy = Some((verifier(r, &provider)?, names.to_vec()));
     }
-    let builder = if any.is_empty() {
-        builder.with_no_client_auth()
-    } else {
-        builder.with_client_cert_verifier(verifier(any, &provider)?)
-    };
+    let builder = if any.is_empty() { builder.with_no_client_auth() } else { builder.with_client_cert_verifier(verifier(any, &provider)?) };
     let mut c = builder.with_single_cert(chain, key).map_err(|e| format!("server certificate: {e}"))?;
     c.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok((Arc::new(c), trust))
@@ -293,9 +283,8 @@ pub async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, router: Router
                 req.extensions_mut().insert(info.clone());
                 req
             });
-            if let Err(e) = Builder::new(TokioExecutor::new())
-                .serve_connection_with_upgrades(TokioIo::new(stream), TowerToHyperService::new(svc))
-                .await
+            if let Err(e) =
+                Builder::new(TokioExecutor::new()).serve_connection_with_upgrades(TokioIo::new(stream), TowerToHyperService::new(svc)).await
             {
                 tracing::debug!(%peer, "connection: {e}");
             }
@@ -369,11 +358,7 @@ pub mod testpki {
         chain
             .iter()
             .map(|c| {
-                base64::engine::general_purpose::STANDARD
-                    .encode(c.as_ref())
-                    .replace('+', "%2B")
-                    .replace('/', "%2F")
-                    .replace('=', "%3D")
+                base64::engine::general_purpose::STANDARD.encode(c.as_ref()).replace('+', "%2B").replace('/', "%2F").replace('=', "%3D")
             })
             .collect::<Vec<_>>()
             .join(",")
