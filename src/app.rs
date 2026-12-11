@@ -36,6 +36,8 @@ pub struct App {
     pub enroll: crate::enroll::Enroll,
     /// For the broker's monitoring port.
     pub http: reqwest::Client,
+    /// The middleware nodes heard over Zenoh (fleet.rs).
+    pub fleet: crate::fleet::Fleet,
 }
 
 pub type AppState = Arc<App>;

@@ -51,7 +51,7 @@ pub fn who(p: &Principal) -> String {
 
 /// A cross-site form cannot set this content type, and the session check
 /// has already required this server's Origin.
-fn json_request(headers: &HeaderMap) -> Result<(), Refusal> {
+pub fn json_request(headers: &HeaderMap) -> Result<(), Refusal> {
     let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     if ct.starts_with("application/json") {
         Ok(())

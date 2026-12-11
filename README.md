@@ -48,6 +48,9 @@ The requirements, each with the test that holds it, are in
   name, unit and time. equus-express exports them as OpenTelemetry metrics
   over OTLP to Grafana (through Alloy, a collector, or Grafana Cloud), with
   the device named by its certificate, and shows the latest on `/admin`.
+* **The fleet.** The server finds middleware nodes over its Zenoh session,
+  reads what hardware each one reports, and names the hardware target it
+  is: `GET /api/nodes`.
 * **The owner's console.** Certificate requests that a signer elsewhere
   fulfils, mesh enrolment for boards and operator tools (`mwctl enroll`),
   a view of the message broker, and Prometheus metrics. The server holds no
@@ -94,6 +97,8 @@ deployment.
 | `EQUUS_ENROLL_RATE_BURST`, `EQUUS_ENROLL_RATE_PER_MIN` | `10`, `10` | enrolment attempts per client address: a burst, then a steady rate |
 | `EQUUS_ROUTER_NAMES` | empty | the DNS names a `router` certificate may carry, comma-separated; empty refuses the profile |
 | `EQUUS_TRUSTED_PROXY` | empty | addresses or CIDRs of a reverse proxy. Only a request from one of them has its client address taken from the rightmost `X-Forwarded-For` entry. Leave it empty unless every request arrives through that proxy |
+| `EQUUS_TARGETS_DIR` | off | hardware target descriptions, one TOML file each ([deploy/targets](deploy/targets)) |
+| `EQUUS_FLEET_SCAN_SECS` | `15` | how often nodes are asked for `sys/info` and `sys/manifest`; `0` never |
 | `EQUUS_NATS_MONITOR_URL` | off | a NATS server's monitoring port (`http://nats:8222`), for the broker view and the `pubsub_*` metrics |
 | `EQUUS_GRAFANA_URL`, `EQUUS_GRAFANA_DASHBOARD` | off | a Grafana whose dashboard panels 1 to 4 the page embeds; its origin is the only one the page may frame |
 
@@ -116,7 +121,7 @@ HMAC-signed tokens are refused.
 ```toml
 [[grant]]
 who = ["group:equus-admins"]          # *, anonymous, device:<glob>, user:<sub>, email:<glob>, group:<name>, service:<name>
-roles = ["admin", "keys-admin", "enroll"]   # admin, keys, keys-admin, device, enroll, signer, metrics
+roles = ["admin", "keys-admin", "enroll", "fleet"]   # admin, keys, keys-admin, device, enroll, fleet, signer, metrics
 key_sign = ["slot-*"]                 # which token keys they may sign with
 zenoh_put = ["**"]                    # key expressions
 zenoh_sub = ["**"]
@@ -266,6 +271,41 @@ scrape_configs:
     authorization: { type: Bearer, credentials_file: /etc/prometheus/equus.token }
     static_configs: [{ targets: ["equus.example.com:8443"] }]
 ```
+
+## The fleet
+
+| endpoint | what it does | needs |
+|---|---|---|
+| `GET /api/nodes` | every middleware node heard, online or not | role `fleet` |
+| `GET /api/nodes/<id>` | one node | role `fleet` |
+| `GET /api/targets` | the hardware targets from `EQUUS_TARGETS_DIR` | role `fleet` |
+| `POST /api/nodes/scan` | scan now and answer with the listing | role `admin` |
+| `PUT /api/nodes/<id>/labels` | `{labels: [...]}`, to group nodes | role `admin` |
+
+Every `EQUUS_FLEET_SCAN_SECS` the server sends one query on
+`@mw/node/*/sys/info` over its own Zenoh session (the query `mwctl scout`
+sends) and asks each node that answers for `sys/manifest`. It sends
+nothing else to a node. On a mesh whose router checks certificates, the
+server's Zenoh identity needs read access to those two keys.
+
+```json
+{ "id": "00000000000000a1", "chip": "linux-x86_64", "firmware": "26.11.21",
+  "abi": 10, "capacity": 258048, "payload": "running", "caps": ["serve"],
+  "offers": { "abi": 10, "groups": ["timers", "serve", "channels"], "sources": {},
+              "links": [{ "id": 0, "kind": "serial" }],
+              "limits": { "routes": 0, "subscriptions": 16, "channels": 16, "max_message": 512 } },
+  "first_seen": 1797000000, "last_seen": 1797000600, "online": true, "labels": ["bench"],
+  "specialization": { "target": "posix-node", "matched": "chip linux-x86_64 matches linux-*", "notes": [] } }
+```
+
+A node's *specialization* is the hardware target whose `chips` patterns
+match the board the node reports, else its chip; the most literal pattern
+wins. Targets are TOML files in the form the model tool keeps per target,
+so they can be copied from a model repository and given a `chips` line.
+`notes` says where the node differs from its target (a payload store of
+another size, no payload runtime). A node that stops answering stays
+listed with `online: false`. The registry is `nodes.json` in
+`EQUUS_DATA_DIR`.
 
 ## The terminated WebSockets
 

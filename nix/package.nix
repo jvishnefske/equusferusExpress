@@ -9,7 +9,7 @@ rustPlatform.buildRustPackage {
   src = lib.fileset.toSource {
     root = ../.;
     # design.md and the end-to-end client are read by the traceability test.
-    fileset = lib.fileset.unions [ ../Cargo.toml ../Cargo.lock ../rustfmt.toml ../src ../static ../design.md ../tests/e2e/client.py ];
+    fileset = lib.fileset.unions [ ../Cargo.toml ../Cargo.lock ../rustfmt.toml ../src ../static ../examples ../design.md ../tests/e2e/client.py ];
   };
 
   cargoLock = {

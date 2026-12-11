@@ -1,0 +1,6 @@
+# Raspberry Pi Pico 2 (RP2350) with the payload runtime.
+name = "rp2350"
+interpreter = "wasmi"
+max_memory_bytes = 131072
+max_image_bytes = 65536
+chips = ["rp2350*"]

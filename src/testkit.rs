@@ -97,6 +97,7 @@ impl Kit {
             journal: store::Journal::file(&cfg.console.data_dir, cfg.console.audit_max_bytes),
             enroll: enroll::Enroll::default(),
             http: reqwest::Client::new(),
+            fleet: crate::fleet::Fleet::open(&cfg.console.data_dir, crate::fleet::testing::targets()).unwrap(),
             cfg,
         });
         Kit { app, dir }

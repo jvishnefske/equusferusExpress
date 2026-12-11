@@ -438,6 +438,36 @@ def console(cookie):
     check("and the session is gone", s == 401, s)
 
 
+def fleet(admin, reader, cookie):
+    print("the fleet: nodes heard over Zenoh, and what hardware each is")
+    tool = {"authorization": f"Bearer {admin}"}
+    s, _, j = call("POST", "/api/nodes/scan", headers={"cookie": cookie, "origin": ORIGIN})
+    check("the owner scans the fleet", s == 200 and j.get("connected") is True, j)
+    nodes = {}
+    for _ in range(30):  # the nodes' queryables reach the router within a moment
+        s, _, j = call("GET", "/api/nodes", headers=tool)
+        nodes = {n["id"]: n for n in j.get("nodes", [])}
+        if len(nodes) >= 2 and all(n.get("offers") for n in nodes.values()):
+            break
+        time.sleep(0.3)
+    a, b = nodes.get("00000000000000a1", {}), nodes.get("00000000000000b2", {})
+    check("both nodes are listed for a tool with the fleet role", s == 200 and a and b, list(nodes))
+    check("the Linux node is the posix-node target, by its chip",
+          a.get("specialization", {}).get("target") == "posix-node" and a.get("online") is True and a.get("abi") == 10, a)
+    check("the Pico is the rp2040 target, by its board",
+          b.get("specialization", {}).get("target") == "rp2040" and "board rp2040-pico" in b.get("specialization", {}).get("matched", ""), b)
+    check("each node's manifest is read", a.get("offers", {}).get("groups") == ["timers", "serve", "channels"]
+          and "imu" in b.get("offers", {}).get("sources", {}), (a.get("offers"), b.get("offers")))
+    s, _, _ = call("GET", "/api/nodes", headers={"authorization": f"Bearer {reader}"})
+    check("a reader without the role is refused", s == 403, s)
+    s, _, _ = call("GET", "/api/nodes")
+    check("and so is nobody", s == 401, s)
+    s, _, j = call("PUT", "/api/nodes/00000000000000a1/labels", body={"labels": ["bench"]}, headers={"cookie": cookie, "origin": ORIGIN})
+    check("the owner labels a node", s == 200 and j.get("labels") == ["bench"], j)
+    s, _, j = call("GET", "/api/targets", headers=tool)
+    check("the targets are listed", s == 200 and {"posix-node", "rp2040"} <= {t["name"] for t in j.get("targets", [])}, j)
+
+
 def audit(admin):
     s, _, j = call("GET", "/api/admin/audit?limit=500", headers={"authorization": f"Bearer {admin}"})
     denies = [e for e in j.get("entries", []) if not e["allowed"]]
@@ -452,6 +482,7 @@ async def main():
     await ros(admin, reader)
     await through_traefik(admin)
     sensors(admin)
+    fleet(admin, reader, cookie)
     audit(admin)
     console(cookie)
     print(f"\n{'FAILED: ' + ', '.join(failures) if failures else 'all checks passed'}")
