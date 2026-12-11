@@ -165,10 +165,7 @@ pub async fn callback(State(app): State<AppState>, Query(q): Query<Callback>, re
     };
     let p = Principal::User(user);
     app.journal.record(&crate::certs::who(&p), "login", json!({}));
-    let cookie = format!(
-        "{SESSION_COOKIE}={id}; Path=/; Max-Age={}; HttpOnly; Secure; SameSite=Lax",
-        life.as_secs()
-    );
+    let cookie = format!("{SESSION_COOKIE}={id}; Path=/; Max-Age={}; HttpOnly; Secure; SameSite=Lax", life.as_secs());
     let mut r = Redirect::to(&next).into_response();
     r.headers_mut().append(header::SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
     clear_login_cookie(&mut r);

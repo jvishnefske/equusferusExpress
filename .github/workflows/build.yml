@@ -2,17 +2,31 @@ name: Build
 
 on:
   push:
-    branches: [ "main" , "dev"]
+    branches: ["main"]
   pull_request:
-    branches: [ "main" , "dev"]
+    branches: ["main"]
 
 # Every job only reads the repository.
 permissions:
   contents: read
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The toolchain every job uses (the flake's nixpkgs has the same one).
+  RUST_TOOLCHAIN: "1.95.0"
+  CARGO_LLVM_COV: "0.8.7"
+  RUFF: "0.15.14"
+  SHELLCHECK: "0.11.0"
+  # Line coverage of the server from the unit tests and the end-to-end run
+  # (scripts/coverage.sh). The measured value, rounded down; it only goes up.
+  COVERAGE_FLOOR: "88"
+
 jobs:
-  server:
-    name: Server (Rust)
+  format:
+    name: Format
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -20,38 +34,76 @@ jobs:
         persist-credentials: false
     - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       with:
-        toolchain: stable
-        components: clippy, rustfmt
+        toolchain: ${{ env.RUST_TOOLCHAIN }}
+        components: rustfmt
+    - run: cargo fmt --check
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        persist-credentials: false
+    - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      with:
+        toolchain: ${{ env.RUST_TOOLCHAIN }}
+        components: clippy
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-    - name: Tools for the token test and the end-to-end run
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y softhsm2 python3-websockets python3-cryptography
-        # zenohd, static, from middleware's rolling release.
-        sudo curl --proto '=https' --tlsv1.2 -fsSL -o /usr/local/bin/zenohd \
-          https://github.com/jvishnefske/middleware/releases/download/main-latest/zenohd-x86_64-linux-none
-        sudo chmod +x /usr/local/bin/zenohd
-        # traefik, for the passTLSClientCert checks.
-        curl --proto '=https' --tlsv1.2 -fsSL https://github.com/traefik/traefik/releases/download/v3.7.13/traefik_v3.7.13_linux_amd64.tar.gz \
-          | sudo tar -xz -C /usr/local/bin traefik
-        # otelcol-contrib, a real OTLP receiver for the SenML export checks.
-        curl --proto '=https' --tlsv1.2 -fsSL https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.151.0/otelcol-contrib_0.151.0_linux_amd64.tar.gz \
-          | sudo tar -xz -C /usr/local/bin otelcol-contrib
-    - name: Clippy
+    - name: Clippy, warnings as errors
       run: cargo clippy --locked --all-targets -- -D warnings
-    - name: Unit tests (with a SoftHSM token)
+    - name: ShellCheck (scripts)
       run: |
-        export SOFTHSM2_CONF="$RUNNER_TEMP/softhsm2.conf"
-        mkdir -p "$RUNNER_TEMP/tokens"
-        printf 'directories.tokendir = %s/tokens\nobjectstore.backend = file\n' "$RUNNER_TEMP" > "$SOFTHSM2_CONF"
-        softhsm2-util --init-token --free --label ci --so-pin 5678 --pin 1234
-        EQUUS_TEST_PKCS11_MODULE=/usr/lib/softhsm/libsofthsm2.so EQUUS_TEST_PKCS11_TOKEN=ci EQUUS_TEST_PKCS11_PIN=1234 \
-          cargo test --locked
+        curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
+          "https://github.com/koalaman/shellcheck/releases/download/v$SHELLCHECK/shellcheck-v$SHELLCHECK.linux.x86_64.tar.xz" \
+          | tar -xJ --strip-components=1 "shellcheck-v$SHELLCHECK/shellcheck"
+        ./shellcheck tests/e2e/*.sh scripts/*.sh
+    - name: Ruff (test clients)
+      run: |
+        pipx install "ruff==$RUFF"
+        ruff check tests scripts
+
+  tests:
+    name: Tests
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        persist-credentials: false
+    - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      with:
+        toolchain: ${{ env.RUST_TOOLCHAIN }}
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+    - name: Tools for the token tests and the end-to-end run
+      run: scripts/ci-tools.sh
+    - name: Unit and router tests (with a SoftHSM token)
+      run: cargo test --locked
     - name: End to end (one port, SoftHSM, zenohd, Traefik, OpenTelemetry Collector, rosbridge stand-in, test OIDC provider)
       run: tests/e2e/run.sh
 
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        persist-credentials: false
+    - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      with:
+        toolchain: ${{ env.RUST_TOOLCHAIN }}
+        components: llvm-tools-preview
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      with:
+        key: coverage
+    - name: Tools for the token tests and the end-to-end run
+      run: scripts/ci-tools.sh
+    - name: cargo-llvm-cov
+      run: command -v cargo-llvm-cov || cargo install cargo-llvm-cov --version "$CARGO_LLVM_COV" --locked
+    - name: Coverage of the unit tests and the end-to-end run, against the floor
+      run: scripts/coverage.sh "$COVERAGE_FLOOR"
+
   nix:
-    name: Nix (package with tests, OCI image)
+    name: Nix
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

@@ -274,7 +274,7 @@ async def ros(admin, reader):
         check("fragments are refused (they hide operations)", m.get("op") == "status" and "fragment" in m.get("msg", ""), m)
     await asyncio.sleep(0.2)
     with open(f"{D}/rosbridge.log") as f:
-        seen = [json.loads(l) for l in f]
+        seen = [json.loads(line) for line in f]
     leaked = [m for m in seen if m.get("op") in ("fragment", "call_service") and m.get("service") == "/reset"
               or (m.get("op") == "publish" and m.get("msg", {}).get("data") == "nope") or m.get("op") == "fragment"]
     check("nothing refused reached rosbridge", not leaked, leaked)

@@ -255,11 +255,7 @@ pub fn session_cookie(parts: &Parts) -> Option<String> {
 }
 
 fn is_ws_upgrade(parts: &Parts) -> bool {
-    parts
-        .headers
-        .get(header::UPGRADE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+    parts.headers.get(header::UPGRADE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
 }
 
 /// A request a browser sent from a page that is not ours: it carries an
@@ -285,8 +281,7 @@ impl FromRequestParts<AppState> for Principal {
         //    A browser sends an installed client certificate on its own, as it
         //    does a cookie, so a foreign page gets the same refusal.
         if let Some(conn) = parts.extensions.get::<ConnInfo>() {
-            let has_device = conn.device.is_some()
-                || (conn.proxy.is_some() && parts.headers.contains_key(crate::tls::FORWARDED_CERT));
+            let has_device = conn.device.is_some() || (conn.proxy.is_some() && parts.headers.contains_key(crate::tls::FORWARDED_CERT));
             if has_device && changes_state(parts) && foreign_origin(parts, app) {
                 return Err(ApiError::Forbidden("cross-origin request with a client certificate".into()));
             }

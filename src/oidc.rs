@@ -471,7 +471,11 @@ pub fn safe_next(next: &str) -> String {
         && !matches!(b.get(1), Some(b'/') | Some(b'\\'))
         && b.iter().all(|&c| c.is_ascii_alphanumeric() || b"/-._~%?=&+:@!$'()*,;".contains(&c))
         && !next.contains("://");
-    if ok { next.to_string() } else { "/admin".into() }
+    if ok {
+        next.to_string()
+    } else {
+        "/admin".into()
+    }
 }
 
 #[cfg(test)]
@@ -511,7 +515,10 @@ mod tests {
         assert_eq!(id_token_refusal(&ok, "admin", "n1"), None);
         assert_eq!(id_token_refusal(&json!({"aud": ["admin", "other"], "azp": "admin", "nonce": "n1"}), "admin", "n1"), None);
         assert_eq!(id_token_refusal(&json!({"aud": ["admin", "other"], "nonce": "n1"}), "admin", "n1"), Some("wrong authorized party"));
-        assert_eq!(id_token_refusal(&json!({"aud": "admin", "azp": "other", "nonce": "n1"}), "admin", "n1"), Some("wrong authorized party"));
+        assert_eq!(
+            id_token_refusal(&json!({"aud": "admin", "azp": "other", "nonce": "n1"}), "admin", "n1"),
+            Some("wrong authorized party")
+        );
         assert_eq!(id_token_refusal(&json!({"aud": "admin", "azp": 7, "nonce": "n1"}), "admin", "n1"), Some("wrong authorized party"));
         assert_eq!(id_token_refusal(&json!({"aud": "admin", "nonce": "n2"}), "admin", "n1"), Some("wrong nonce"));
         assert_eq!(id_token_refusal(&json!({"aud": "admin"}), "admin", "n1"), Some("wrong nonce"));
@@ -536,8 +543,19 @@ mod tests {
     fn next_stays_on_this_server() {
         assert_eq!(safe_next("/admin/keys"), "/admin/keys");
         assert_eq!(safe_next("/admin?tab=keys"), "/admin?tab=keys");
-        for bad in ["//evil.example", "https://evil.example", "/\\evil", "evil", "/x?u=https://e",
-                    "/\t/evil.example", "/\n/evil.example", "/ /evil", "/\r//evil", "/a\u{0}b", "/é"] {
+        for bad in [
+            "//evil.example",
+            "https://evil.example",
+            "/\\evil",
+            "evil",
+            "/x?u=https://e",
+            "/\t/evil.example",
+            "/\n/evil.example",
+            "/ /evil",
+            "/\r//evil",
+            "/a\u{0}b",
+            "/é",
+        ] {
             assert_eq!(safe_next(bad), "/admin", "{bad}");
         }
     }

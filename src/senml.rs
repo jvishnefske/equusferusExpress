@@ -154,7 +154,9 @@ const KNOWN: [&str; 15] = ["bver", "bn", "bt", "bu", "bv", "bs", "n", "u", "v", 
 fn num(f: &Fields, k: &str) -> Result<Option<f64>, Error> {
     match f.get(k) {
         None => Ok(None),
-        Some(Value::Number(n)) => n.as_f64().filter(|x| x.is_finite()).map(Some).ok_or_else(|| Error(format!("{k} is not a finite number"))),
+        Some(Value::Number(n)) => {
+            n.as_f64().filter(|x| x.is_finite()).map(Some).ok_or_else(|| Error(format!("{k} is not a finite number")))
+        }
         Some(_) => err(format!("{k} is not a number")),
     }
 }
@@ -171,10 +173,7 @@ fn text<'a>(f: &'a Fields, k: &str) -> Result<Option<&'a str>, Error> {
 /// digits and `-:./_`.
 fn valid_name(n: &str) -> bool {
     let b = n.as_bytes();
-    !b.is_empty()
-        && b.len() <= 256
-        && b[0].is_ascii_alphanumeric()
-        && b.iter().all(|&c| c.is_ascii_alphanumeric() || b"-:./_".contains(&c))
+    !b.is_empty() && b.len() <= 256 && b[0].is_ascii_alphanumeric() && b.iter().all(|&c| c.is_ascii_alphanumeric() || b"-:./_".contains(&c))
 }
 
 fn valid_unit(u: &str) -> bool {
@@ -266,13 +265,7 @@ pub fn resolve(records: Vec<Fields>) -> Result<Vec<Reading>, Error> {
         } else {
             Measured::Other
         };
-        out.push(Reading {
-            quantity: quantity_of(n, &bn),
-            name,
-            unit,
-            value,
-            time_ns: (t * 1e9) as u128,
-        });
+        out.push(Reading { quantity: quantity_of(n, &bn), name, unit, value, time_ns: (t * 1e9) as u128 });
     }
     Ok(out)
 }
@@ -373,7 +366,11 @@ mod tests {
                 (C::Integer(1.into()), C::Text("Cel".into())),
                 (C::Integer(2.into()), C::Float(21.5)),
             ]),
-            C::Map(vec![(C::Integer(0.into()), C::Text("co2".into())), (C::Integer(1.into()), C::Text("ppm".into())), (C::Integer(2.into()), C::Integer(612.into()))]),
+            C::Map(vec![
+                (C::Integer(0.into()), C::Text("co2".into())),
+                (C::Integer(1.into()), C::Text("ppm".into())),
+                (C::Integer(2.into()), C::Integer(612.into())),
+            ]),
             C::Map(vec![(C::Integer(0.into()), C::Text("raw".into())), (C::Integer(8.into()), C::Bytes(vec![0, 1]))]),
         ]);
         let mut buf = Vec::new();
@@ -395,7 +392,8 @@ mod tests {
         assert!(parse_cbor(&deep).is_err(), "nesting is bounded");
 
         let mut must = Vec::new();
-        let bad = C::Array(vec![C::Map(vec![(C::Integer((-300).into()), C::Integer(1.into())), (C::Integer(2.into()), C::Integer(1.into()))])]);
+        let bad =
+            C::Array(vec![C::Map(vec![(C::Integer((-300).into()), C::Integer(1.into())), (C::Integer(2.into()), C::Integer(1.into()))])]);
         ciborium::ser::into_writer(&bad, &mut must).unwrap();
         assert!(parse_cbor(&must).unwrap_err().0.contains("must-understand"));
     }

@@ -65,18 +65,28 @@ async fn a_request_is_queued_claimed_and_issued_once() {
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     let queued = r.json();
     let rid = queued["rid"].as_str().unwrap().to_string();
-    assert_eq!((queued["status"].as_str(), queued["requested_by"].as_str(), queued["identity"].as_str()), (Some("pending"), Some(OWNER), Some("sensor-7")));
+    assert_eq!(
+        (queued["status"].as_str(), queued["requested_by"].as_str(), queued["identity"].as_str()),
+        (Some("pending"), Some(OWNER), Some("sensor-7"))
+    );
     assert!(queued.get("csr").is_none(), "the list never carries the request's bytes");
     // A second request for the identity waits for the first.
     let dup = Call::post("/api/certs").session(&owner).json(json!({"identity": "sensor-7", "csr": request})).send(&kit).await;
-    assert_eq!((dup.status, dup.error().as_str()), (StatusCode::CONFLICT, "a request for this identity is already open (pending or signing)"));
+    assert_eq!(
+        (dup.status, dup.error().as_str()),
+        (StatusCode::CONFLICT, "a request for this identity is already open (pending or signing)")
+    );
 
     // The signer sees what is waiting, without the request itself.
     let pending = Call::get("/api/signer/pending").bearer(SIGNER_TOKEN).send(&kit).await;
     assert_eq!(pending.json(), json!([{"rid": rid, "identity": "sensor-7"}]));
     // A result before the claim is refused.
     let cert = FakePki::new().certificate;
-    let early = Call::post("/api/signer/result").bearer(SIGNER_TOKEN).json(json!({"rid": rid, "status": "issued", "certificate": cert, "serial": "0A"})).send(&kit).await;
+    let early = Call::post("/api/signer/result")
+        .bearer(SIGNER_TOKEN)
+        .json(json!({"rid": rid, "status": "issued", "certificate": cert, "serial": "0A"}))
+        .send(&kit)
+        .await;
     assert_eq!(early.status, StatusCode::CONFLICT);
     assert!(early.error().contains("results are taken only for claimed (signing) requests"));
 
@@ -87,13 +97,18 @@ async fn a_request_is_queued_claimed_and_issued_once() {
     let again = Call::post("/api/signer/claim").bearer(SIGNER_TOKEN).json(json!({"rid": rid})).send(&kit).await;
     assert_eq!((again.status, again.error().as_str()), (StatusCode::CONFLICT, "the request is signing, not pending"));
     assert_eq!(Call::get("/api/signer/pending").bearer(SIGNER_TOKEN).send(&kit).await.json(), json!([]));
-    let unknown = Call::post("/api/signer/claim").bearer(SIGNER_TOKEN).json(json!({"rid": "0123abcd-0123-4abc-8abc-0123456789ab"})).send(&kit).await;
+    let unknown =
+        Call::post("/api/signer/claim").bearer(SIGNER_TOKEN).json(json!({"rid": "0123abcd-0123-4abc-8abc-0123456789ab"})).send(&kit).await;
     assert_eq!(unknown.status, StatusCode::NOT_FOUND);
 
     // Not downloadable until issued.
     let path = format!("/api/certs/{rid}/cert.pem");
     assert_eq!(Call::get(&path).session(&owner).send(&kit).await.status, StatusCode::NOT_FOUND);
-    for bad in [json!({"rid": rid, "status": "issued"}), json!({"rid": rid, "status": "issued", "certificate": "nope", "serial": "0A"}), json!({"rid": rid, "status": "done"})] {
+    for bad in [
+        json!({"rid": rid, "status": "issued"}),
+        json!({"rid": rid, "status": "issued", "certificate": "nope", "serial": "0A"}),
+        json!({"rid": rid, "status": "done"}),
+    ] {
         assert_eq!(Call::post("/api/signer/result").bearer(SIGNER_TOKEN).json(bad).send(&kit).await.status, StatusCode::BAD_REQUEST);
     }
     let result = json!({"rid": rid, "status": "issued", "certificate": cert, "serial": "0A", "note": "issued; broker sync failed, check the signer"});
@@ -103,7 +118,11 @@ async fn a_request_is_queued_claimed_and_issued_once() {
     assert_eq!(done.json()["note"], "issued; broker sync failed, check the signer");
     // A repeat of the result this server already took is acknowledged; a different one is not.
     assert_eq!(Call::post("/api/signer/result").bearer(SIGNER_TOKEN).json(result).send(&kit).await.status, StatusCode::OK);
-    let other = Call::post("/api/signer/result").bearer(SIGNER_TOKEN).json(json!({"rid": rid, "status": "issued", "certificate": cert, "serial": "0B"})).send(&kit).await;
+    let other = Call::post("/api/signer/result")
+        .bearer(SIGNER_TOKEN)
+        .json(json!({"rid": rid, "status": "issued", "certificate": cert, "serial": "0B"}))
+        .send(&kit)
+        .await;
     assert_eq!(other.status, StatusCode::CONFLICT);
 
     let pem = Call::get(&path).session(&owner).send(&kit).await;
@@ -135,29 +154,48 @@ async fn the_owner_can_cancel_a_request_stuck_in_signing_and_a_late_result_is_re
     let twice = Call::post(&path).session(&owner).json(json!({})).send(&kit).await;
     assert_eq!((twice.status, twice.error().as_str()), (StatusCode::CONFLICT, "the request is already failed"));
 
-    let late = Call::post("/api/signer/result").bearer(SIGNER_TOKEN).json(json!({"rid": rid, "status": "issued", "certificate": FakePki::new().certificate, "serial": "0A"})).send(&kit).await;
+    let late = Call::post("/api/signer/result")
+        .bearer(SIGNER_TOKEN)
+        .json(json!({"rid": rid, "status": "issued", "certificate": FakePki::new().certificate, "serial": "0A"}))
+        .send(&kit)
+        .await;
     assert_eq!(late.status, StatusCode::CONFLICT);
     // The identity is free again, and a pending request cancels with its own reason.
     let rid2 = queue("sensor-1").send(&kit).await.json()["rid"].as_str().unwrap().to_string();
     let c = Call::post(&format!("/api/certs/{rid2}/cancel")).session(&owner).json(json!({})).send(&kit).await;
     assert_eq!(c.json()["error"], "cancelled by the owner");
-    assert_eq!(Call::post("/api/certs/0123abcd-0123-4abc-8abc-0123456789ab/cancel").session(&owner).json(json!({})).send(&kit).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        Call::post("/api/certs/0123abcd-0123-4abc-8abc-0123456789ab/cancel").session(&owner).json(json!({})).send(&kit).await.status,
+        StatusCode::NOT_FOUND
+    );
     let log = kit.audit_log();
-    assert!(log.contains("\"action\":\"cert_cancelled\"") && log.contains("\"was\":\"signing\"") && log.contains("\"was\":\"pending\""), "{log}");
+    assert!(
+        log.contains("\"action\":\"cert_cancelled\"") && log.contains("\"was\":\"signing\"") && log.contains("\"was\":\"pending\""),
+        "{log}"
+    );
 }
 
 #[tokio::test]
 async fn a_failed_result_is_recorded_with_its_reason() {
     let (kit, _idp, _pki) = console(|_| {}).await;
     let owner = kit.session(OWNER, &[]);
-    let rid = Call::post("/api/certs").session(&owner).json(json!({"identity": "sensor-2", "csr": csr("sensor-2")})).send(&kit).await.json()["rid"].as_str().unwrap().to_string();
+    let rid =
+        Call::post("/api/certs").session(&owner).json(json!({"identity": "sensor-2", "csr": csr("sensor-2")})).send(&kit).await.json()
+            ["rid"]
+            .as_str()
+            .unwrap()
+            .to_string();
     Call::post("/api/signer/claim").bearer(SIGNER_TOKEN).json(json!({"rid": rid})).send(&kit).await;
     let long = "x".repeat(400);
-    let r = Call::post("/api/signer/result").bearer(SIGNER_TOKEN).json(json!({"rid": rid, "status": "failed", "error": long})).send(&kit).await;
+    let r =
+        Call::post("/api/signer/result").bearer(SIGNER_TOKEN).json(json!({"rid": rid, "status": "failed", "error": long})).send(&kit).await;
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(r.json()["error"].as_str().unwrap().len(), 300, "the reason is cut, not refused");
     // A repeated failure is acknowledged whatever its text.
-    assert_eq!(Call::post("/api/signer/result").bearer(SIGNER_TOKEN).json(json!({"rid": rid, "status": "failed"})).send(&kit).await.status, StatusCode::OK);
+    assert_eq!(
+        Call::post("/api/signer/result").bearer(SIGNER_TOKEN).json(json!({"rid": rid, "status": "failed"})).send(&kit).await.status,
+        StatusCode::OK
+    );
     assert_eq!(kit.journal_actions().last().map(String::as_str), Some("cert_failed"));
 }
 
@@ -178,8 +216,18 @@ async fn requests_are_checked_before_they_are_queued() {
     // Same-origin JSON only.
     let body = json!({"identity": "sensor-1", "csr": csr("sensor-1")});
     assert_eq!(Call::post("/api/certs").cookie_only(&owner).json(body.clone()).send(&kit).await.status, StatusCode::FORBIDDEN);
-    assert_eq!(Call::post("/api/certs").cookie_only(&owner).header("origin", "https://evil.example.com").json(body.clone()).send(&kit).await.status, StatusCode::FORBIDDEN);
-    let form = Call::post("/api/certs").session(&owner).raw("application/x-www-form-urlencoded", body.to_string().as_bytes()).send(&kit).await;
+    assert_eq!(
+        Call::post("/api/certs")
+            .cookie_only(&owner)
+            .header("origin", "https://evil.example.com")
+            .json(body.clone())
+            .send(&kit)
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    let form =
+        Call::post("/api/certs").session(&owner).raw("application/x-www-form-urlencoded", body.to_string().as_bytes()).send(&kit).await;
     assert_eq!((form.status, form.error().as_str()), (StatusCode::FORBIDDEN, "bad origin or content type"));
     assert!(kit.audit_log().is_empty(), "nothing was queued");
 }
@@ -211,7 +259,10 @@ async fn a_corrupt_request_list_fails_loudly_and_is_never_overwritten() {
     let file = kit.dir.path().join("requests.json");
     std::fs::write(&file, "{not json").unwrap();
     assert_eq!(Call::get("/api/certs").session(&owner).send(&kit).await.status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(Call::post("/api/certs").session(&owner).json(json!({"identity": "sensor-1", "csr": csr("sensor-1")})).send(&kit).await.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        Call::post("/api/certs").session(&owner).json(json!({"identity": "sensor-1", "csr": csr("sensor-1")})).send(&kit).await.status,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
     assert_eq!(Call::get("/api/signer/pending").bearer(SIGNER_TOKEN).send(&kit).await.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(Call::get("/metrics").bearer(METRICS_TOKEN).send(&kit).await.status, StatusCode::INTERNAL_SERVER_ERROR);
     // An enrolment that issues but cannot be saved is still journalled and returned.
@@ -259,7 +310,10 @@ async fn enrolment_signs_an_operators_request_through_the_ca_tool() {
 
     // The journal names the CN, the profile and the serial; the list keeps the record.
     let line: Value = serde_json::from_str(kit.audit_log().lines().last().unwrap()).unwrap();
-    assert_eq!((line["action"].as_str(), line["who"].as_str(), line["identity"].as_str()), (Some("cert_enrolled"), Some(OWNER), Some("kd240-0123456789abcdef")));
+    assert_eq!(
+        (line["action"].as_str(), line["who"].as_str(), line["identity"].as_str()),
+        (Some("cert_enrolled"), Some(OWNER), Some("kd240-0123456789abcdef"))
+    );
     assert_eq!((line["profile"].as_str(), line["serial"].as_str(), line["via"].as_str()), (Some("node"), Some(serial), Some("mwctl")));
     let saved = &kit.requests.load().unwrap()[0];
     assert_eq!((saved.status.as_str(), saved.via.as_deref(), saved.profile.as_deref()), ("issued", Some("mwctl"), Some("node")));
@@ -271,12 +325,29 @@ async fn enrolment_refuses_tokens_that_are_not_an_owners_from_the_enrolment_clie
     let (kit, idp, pki) = console(|_| {}).await;
     let cases: Vec<(&str, String, &str, bool)> = vec![
         ("inactive", idp.token("inactive", OWNER, |c| c["active"] = json!(false)), "the token is not active", false),
-        ("another issuer", idp.token("iss", OWNER, |c| c["iss"] = json!("https://evil.example.com/realms/test")), "the token is from another issuer", true),
+        (
+            "another issuer",
+            idp.token("iss", OWNER, |c| c["iss"] = json!("https://evil.example.com/realms/test")),
+            "the token is from another issuer",
+            true,
+        ),
         ("another client", idp.token("azp", OWNER, |c| c["azp"] = json!("admin")), "the token is not from client mwctl", true),
         ("another audience", idp.token("aud", OWNER, |c| c["aud"] = json!(["account"])), "the token is not meant for admin", true),
         ("another account", idp.token("other", "someone@example.com", |_| {}), "this account may not enrol boards", true),
-        ("an unverified email", idp.token("unverified", OWNER, |c| c["email_verified"] = json!(false)), "this account may not enrol boards", true),
-        ("no subject", idp.token("nosub", OWNER, |c| { c.as_object_mut().unwrap().remove("sub"); }), "this account may not enrol boards", false),
+        (
+            "an unverified email",
+            idp.token("unverified", OWNER, |c| c["email_verified"] = json!(false)),
+            "this account may not enrol boards",
+            true,
+        ),
+        (
+            "no subject",
+            idp.token("nosub", OWNER, |c| {
+                c.as_object_mut().unwrap().remove("sub");
+            }),
+            "this account may not enrol boards",
+            false,
+        ),
         ("unknown to the provider", "made-up-token".to_string(), "the token is not active", false),
     ];
     for (name, token, why, journalled) in cases {
@@ -313,21 +384,38 @@ async fn enrolment_checks_the_name_the_request_and_the_request_id() {
         (json!({"cn": "tool-a--b", "csr": csr("x")}), "cn must be tool-<id>: 1 to 63 of [a-z0-9-], no leading, trailing or doubled dash"),
         (json!({"cn": "tool-a", "csr": "-----BEGIN CERTIFICATE-----"}), "csr must be a PEM certificate request"),
         (json!({"cn": "tool-a"}), "csr must be a PEM certificate request"),
-        (json!({"cn": "tool-a", "csr": csr("tool-a"), "request_id": "ABCDEF00-0000-4000-8000-000000000000"}), "request_id must be a lowercase UUID"),
+        (
+            json!({"cn": "tool-a", "csr": csr("tool-a"), "request_id": "ABCDEF00-0000-4000-8000-000000000000"}),
+            "request_id must be a lowercase UUID",
+        ),
         (json!({"cn": "tool-a", "csr": csr("tool-a"), "request_id": 7}), "request_id must be a lowercase UUID"),
         (json!({"cn": "tool-a", "csr": csr("tool-a"), "profile": "root"}), "profile must be one of node, tool, router"),
-        (json!({"cn": "mesh.example.com", "csr": csr("mesh.example.com")}), "cn must be kd240-<16 hex digits> or tool-<id>, or profile must say which"),
-        (json!({"cn": "mesh.example.com", "csr": csr("x"), "profile": "router", "dns": "mesh.example.com"}), "dns must be an array of 1 to 8 DNS names"),
+        (
+            json!({"cn": "mesh.example.com", "csr": csr("mesh.example.com")}),
+            "cn must be kd240-<16 hex digits> or tool-<id>, or profile must say which",
+        ),
+        (
+            json!({"cn": "mesh.example.com", "csr": csr("x"), "profile": "router", "dns": "mesh.example.com"}),
+            "dns must be an array of 1 to 8 DNS names",
+        ),
     ] {
         let r = enroll(&kit, &token, body).await;
         assert_eq!((r.status, r.error().as_str()), (StatusCode::BAD_REQUEST, msg));
     }
     let outside = enroll(&kit, &token, json!({"cn": "other.example.com", "csr": csr("x"), "profile": "router"})).await;
-    assert_eq!((outside.status, outside.error().as_str()), (StatusCode::FORBIDDEN, "other.example.com is not one of this server's router names"));
+    assert_eq!(
+        (outside.status, outside.error().as_str()),
+        (StatusCode::FORBIDDEN, "other.example.com is not one of this server's router names")
+    );
     assert_eq!(pki.runs(), 0);
 
     // The router profile: a server certificate for the allowlisted names, the CN first.
-    let r = enroll(&kit, &token, json!({"cn": "mesh.example.com", "csr": csr("mesh.example.com"), "profile": "router", "dns": ["router.example.com"]})).await;
+    let r = enroll(
+        &kit,
+        &token,
+        json!({"cn": "mesh.example.com", "csr": csr("mesh.example.com"), "profile": "router", "dns": ["router.example.com"]}),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let argv = pki.argv();
     assert_eq!(&argv[..3], ["server", "--key", "zenoh-ca"]);
@@ -339,7 +427,10 @@ async fn enrolment_checks_the_name_the_request_and_the_request_id() {
     assert_eq!((r.status, r.error().as_str()), (StatusCode::UNPROCESSABLE_ENTITY, "the CA did not issue a certificate for this request"));
     assert!(!r.text().contains("4411"));
     let line: Value = serde_json::from_str(kit.audit_log().lines().last().unwrap()).unwrap();
-    assert_eq!((line["action"].as_str(), line["identity"].as_str(), line["profile"].as_str()), (Some("enroll_failed"), Some("tool-refused"), Some("tool")));
+    assert_eq!(
+        (line["action"].as_str(), line["identity"].as_str(), line["profile"].as_str()),
+        (Some("enroll_failed"), Some("tool-refused"), Some("tool"))
+    );
 }
 
 #[tokio::test]
@@ -414,13 +505,21 @@ async fn enrolment_is_rate_limited_per_client_address_and_forwarded_for_counts_o
         assert_eq!(attempt("10.42.0.7", Some("198.51.100.9, 192.0.2.1")).send(&kit).await.status, StatusCode::BAD_REQUEST);
     }
     assert_eq!(attempt("10.42.0.7", Some("198.51.100.10, 192.0.2.1")).send(&kit).await.status, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(attempt("10.42.0.7", Some("192.0.2.1, 192.0.2.2")).send(&kit).await.status, StatusCode::BAD_REQUEST, "another client behind the proxy");
+    assert_eq!(
+        attempt("10.42.0.7", Some("192.0.2.1, 192.0.2.2")).send(&kit).await.status,
+        StatusCode::BAD_REQUEST,
+        "another client behind the proxy"
+    );
     // The mTLS proxy (EQUUS_PROXY_CA) is trusted the same way, wherever it connects from.
     for _ in 0..2 {
         assert_eq!(attempt("172.16.0.2", Some("192.0.2.77")).via_mtls_proxy().send(&kit).await.status, StatusCode::BAD_REQUEST);
     }
     assert_eq!(attempt("172.16.0.2", Some("192.0.2.77")).via_mtls_proxy().send(&kit).await.status, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(attempt("172.16.0.2", Some("192.0.2.77")).send(&kit).await.status, StatusCode::BAD_REQUEST, "without its certificate the header is ignored");
+    assert_eq!(
+        attempt("172.16.0.2", Some("192.0.2.77")).send(&kit).await.status,
+        StatusCode::BAD_REQUEST,
+        "without its certificate the header is ignored"
+    );
     // A proxy that sends no usable header is counted as itself.
     assert_eq!(attempt("10.42.0.8", Some("not-an-address")).send(&kit).await.status, StatusCode::BAD_REQUEST);
 }
@@ -433,9 +532,23 @@ async fn enrolment_answers_503_until_the_ca_tool_and_sign_in_are_configured() {
     assert_eq!((r.status, r.error().as_str()), (StatusCode::SERVICE_UNAVAILABLE, "enrolment is not configured on this server"));
     let pki = FakePki::new();
     let no_oidc = Kit::build(POLICY, |c| pki.configure(c), None, None);
-    assert_eq!(Call::post("/api/enroll").bearer("x").json(enroll_body("tool-a")).send(&no_oidc).await.status, StatusCode::SERVICE_UNAVAILABLE);
-    let partial = Kit::build(POLICY, |c| { pki.configure(c); c.console.pki_key = None; }, Some(idp.oidc()), None);
-    assert_eq!(Call::post("/api/enroll").bearer("x").json(enroll_body("tool-a")).send(&partial).await.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        Call::post("/api/enroll").bearer("x").json(enroll_body("tool-a")).send(&no_oidc).await.status,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let partial = Kit::build(
+        POLICY,
+        |c| {
+            pki.configure(c);
+            c.console.pki_key = None;
+        },
+        Some(idp.oidc()),
+        None,
+    );
+    assert_eq!(
+        Call::post("/api/enroll").bearer("x").json(enroll_body("tool-a")).send(&partial).await.status,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
 }
 
 // --- the broker view and Prometheus ------------------------------------------
@@ -510,13 +623,20 @@ async fn signing_out_is_a_same_origin_post() {
         assert_eq!((get.status, get.header("allow")), (StatusCode::METHOD_NOT_ALLOWED, Some("POST")));
     }
     assert_eq!(Call::post("/logout").cookie_only(&owner).send(&kit).await.status, StatusCode::FORBIDDEN, "no Origin");
-    assert_eq!(Call::post("/logout").cookie_only(&owner).header("origin", "https://evil.example.com").send(&kit).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        Call::post("/logout").cookie_only(&owner).header("origin", "https://evil.example.com").send(&kit).await.status,
+        StatusCode::FORBIDDEN
+    );
     assert_eq!(Call::get("/api/me").session(&owner).send(&kit).await.json(), json!({"email": OWNER}), "still signed in");
 
     let out = Call::post("/logout").session(&owner).send(&kit).await;
     assert_eq!((out.status, out.header("location")), (StatusCode::SEE_OTHER, Some("/auth/signed-out")));
     assert!(out.header("set-cookie").unwrap().starts_with("equus_session=; ") && out.header("set-cookie").unwrap().contains("Max-Age=0"));
-    assert_eq!(Call::get("/api/me").session(&owner).send(&kit).await.status, StatusCode::UNAUTHORIZED, "the session is gone, not just the cookie");
+    assert_eq!(
+        Call::get("/api/me").session(&owner).send(&kit).await.status,
+        StatusCode::UNAUTHORIZED,
+        "the session is gone, not just the cookie"
+    );
     let page = Call::get("/auth/signed-out").send(&kit).await;
     assert!(page.text().contains("href=\"/login\""));
 }
@@ -559,7 +679,12 @@ async fn a_login_starts_with_pkce_a_nonce_and_a_cookie_bound_to_the_browser() {
         assert_eq!(q["redirect_uri"], "https://equus.example.com/auth/callback");
         assert!(q["code_challenge"].len() >= 43 && q["nonce"].len() >= 22 && q["state"].len() >= 22);
         let cookie = r.header("set-cookie").unwrap();
-        assert!(cookie.starts_with("equus_login=") && cookie.contains("HttpOnly") && cookie.contains("Secure") && cookie.contains("SameSite=Lax"));
+        assert!(
+            cookie.starts_with("equus_login=")
+                && cookie.contains("HttpOnly")
+                && cookie.contains("Secure")
+                && cookie.contains("SameSite=Lax")
+        );
         // The callback of another browser (no cookie, or another's) is refused.
         let cb = Call::get(&format!("/auth/callback?code=c&state={}", q["state"])).send(&kit).await;
         assert_eq!(cb.status, StatusCode::BAD_REQUEST);
@@ -629,7 +754,11 @@ async fn with_an_empty_policy_nothing_in_the_console_is_reachable() {
     let kit = Kit::build("", |c| pki.configure(c), Some(idp.oidc()), None);
     let owner = kit.session(OWNER, &[]);
     for (method, path, _) in ROUTES {
-        for call in [Call::method(method, path).json(json!({})).session(&owner), Call::method(method, path).json(json!({})).bearer(SIGNER_TOKEN), Call::method(method, path).json(json!({})).bearer(METRICS_TOKEN)] {
+        for call in [
+            Call::method(method, path).json(json!({})).session(&owner),
+            Call::method(method, path).json(json!({})).bearer(SIGNER_TOKEN),
+            Call::method(method, path).json(json!({})).bearer(METRICS_TOKEN),
+        ] {
             assert_eq!(call.send(&kit).await.status, StatusCode::FORBIDDEN, "{method} {path}");
         }
     }
@@ -641,7 +770,15 @@ async fn with_an_empty_policy_nothing_in_the_console_is_reachable() {
 
 #[tokio::test]
 async fn a_token_that_is_not_configured_is_nobodys() {
-    let kit = Kit::build(POLICY, |c| { c.console.signer_token = None; c.console.metrics_token = None; }, None, None);
+    let kit = Kit::build(
+        POLICY,
+        |c| {
+            c.console.signer_token = None;
+            c.console.metrics_token = None;
+        },
+        None,
+        None,
+    );
     assert_eq!(Call::get("/api/signer/pending").bearer("").send(&kit).await.status, StatusCode::UNAUTHORIZED);
     assert_eq!(Call::get("/api/signer/pending").bearer(SIGNER_TOKEN).send(&kit).await.status, StatusCode::UNAUTHORIZED);
     assert_eq!(Call::get("/metrics").bearer(METRICS_TOKEN).send(&kit).await.status, StatusCode::UNAUTHORIZED);
@@ -671,7 +808,8 @@ async fn no_token_pin_or_secret_appears_in_the_server_log_or_the_journal() {
     let out = LOG.get_or_init(|| {
         let out = Captured::default();
         let writer = out.clone();
-        let subscriber = tracing_subscriber::fmt().with_max_level(tracing::Level::TRACE).with_ansi(false).with_writer(move || writer.clone()).finish();
+        let subscriber =
+            tracing_subscriber::fmt().with_max_level(tracing::Level::TRACE).with_ansi(false).with_writer(move || writer.clone()).finish();
         tracing::subscriber::set_global_default(subscriber).expect("no other test installs a subscriber");
         out
     });
@@ -690,16 +828,30 @@ async fn no_token_pin_or_secret_appears_in_the_server_log_or_the_journal() {
     Call::get("/api/signer/pending").bearer(SIGNER_TOKEN).send(&kit).await;
     Call::get("/metrics").bearer(METRICS_TOKEN).send(&kit).await;
     Call::get("/auth/callback?error=invalid_scope&error_description=secret-description-9900&state=state-value-2211").send(&kit).await;
-    Call::get("/auth/callback?code=code-value-4455&state=state-value-2211").header("cookie", "equus_login=binding-value-6677").send(&kit).await;
+    Call::get("/auth/callback?code=code-value-4455&state=state-value-2211")
+        .header("cookie", "equus_login=binding-value-6677")
+        .send(&kit)
+        .await;
     Call::post("/logout").session(&owner).send(&kit).await;
 
     let log = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
     assert!(log.contains("enroll refused from") && log.contains("the CA tool failed"), "the log was captured:\n{log}");
     let journal = kit.audit_log();
     for secret in [
-        good.as_str(), refused.as_str(), "made-up-token-1122", "wrong-signer-token-7788", SIGNER_TOKEN, METRICS_TOKEN,
-        "client-secret-77aa", "pin-3344-for-the-ca-tool", "secret-description-9900", "state-value-2211", "code-value-4455",
-        "binding-value-6677", owner.as_str(), "secret detail",
+        good.as_str(),
+        refused.as_str(),
+        "made-up-token-1122",
+        "wrong-signer-token-7788",
+        SIGNER_TOKEN,
+        METRICS_TOKEN,
+        "client-secret-77aa",
+        "pin-3344-for-the-ca-tool",
+        "secret-description-9900",
+        "state-value-2211",
+        "code-value-4455",
+        "binding-value-6677",
+        owner.as_str(),
+        "secret detail",
     ] {
         assert!(!log.contains(secret), "{secret} in the server log:\n{log}");
         assert!(!journal.contains(secret), "{secret} in the journal:\n{journal}");

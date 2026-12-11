@@ -34,6 +34,8 @@ mod subtle;
 #[cfg(test)]
 mod testkit;
 mod tls;
+#[cfg(test)]
+mod trace;
 mod ws;
 mod zenoh_ws;
 
@@ -155,12 +157,11 @@ async fn start() -> Result<(), String> {
     let db = devices::Db::open(&cfg.db)?;
 
     let p11 = cfg.pkcs11.clone();
-    let chip = tokio::task::spawn_blocking(move || {
-        keys::Pkcs11Chip::open(&p11.module, p11.token.as_deref(), &p11.pin, p11.so_pin.as_deref())
-    })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| format!("PKCS#11 ({}): {e}", cfg.pkcs11.module.display()))?;
+    let chip =
+        tokio::task::spawn_blocking(move || keys::Pkcs11Chip::open(&p11.module, p11.token.as_deref(), &p11.pin, p11.so_pin.as_deref()))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("PKCS#11 ({}): {e}", cfg.pkcs11.module.display()))?;
     let token = chip.token.clone();
     let keys = keys::KeyStore::new(Box::new(chip), token.clone());
 
@@ -226,8 +227,7 @@ async fn start() -> Result<(), String> {
 async fn main() -> std::process::ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,zenoh=warn,zenoh_transport=warn".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,zenoh=warn,zenoh_transport=warn".into()),
         )
         .init();
     match start().await {
@@ -300,9 +300,12 @@ mod tests {
         let s7 = || dev("sensor-7");
         let (st, _) = call(&a, s7(), "POST", "/api/register", Some(json!({"device_id": "sensor-7", "public_key": "x"}))).await;
         assert_eq!(st, StatusCode::OK);
-        let (st, _) = call(&a, s7(), "POST", "/api/telemetry", Some(json!({"device_id": "sensor-7", "timestamp": "t1", "data": {"temp": 21.5}}))).await;
+        let (st, _) =
+            call(&a, s7(), "POST", "/api/telemetry", Some(json!({"device_id": "sensor-7", "timestamp": "t1", "data": {"temp": 21.5}})))
+                .await;
         assert_eq!(st, StatusCode::OK);
-        let (st, _) = call(&a, s7(), "POST", "/api/device/status", Some(json!({"device_id": "sensor-7", "status": "busy", "timestamp": "t2"}))).await;
+        let (st, _) =
+            call(&a, s7(), "POST", "/api/device/status", Some(json!({"device_id": "sensor-7", "status": "busy", "timestamp": "t2"}))).await;
         assert_eq!(st, StatusCode::OK);
         let (st, info) = call(&a, s7(), "GET", "/api/device/info", None).await;
         assert_eq!((st, info["status"].as_str(), info["ip_address"].as_str()), (StatusCode::OK, Some("busy"), Some("10.0.0.9")));
@@ -337,15 +340,33 @@ mod tests {
         let bot = || dev("keybot");
         let ecdsa = json!({"name": "ECDSA", "hash": "SHA-256"});
 
-        let (st, e) = call(&a, bot(), "POST", "/api/subtle/generateKey",
-            Some(json!({"algorithm": {"name": "ECDSA", "namedCurve": "P-256"}, "extractable": true, "keyUsages": ["sign"]}))).await;
+        let (st, e) = call(
+            &a,
+            bot(),
+            "POST",
+            "/api/subtle/generateKey",
+            Some(json!({"algorithm": {"name": "ECDSA", "namedCurve": "P-256"}, "extractable": true, "keyUsages": ["sign"]})),
+        )
+        .await;
         assert_eq!((st, e["error"].as_str()), (StatusCode::BAD_REQUEST, Some("NotSupportedError")));
-        let (st, e) = call(&a, bot(), "POST", "/api/subtle/generateKey",
-            Some(json!({"algorithm": {"name": "RSASSA-PKCS1-v1_5"}, "extractable": false, "keyUsages": ["sign"]}))).await;
+        let (st, e) = call(
+            &a,
+            bot(),
+            "POST",
+            "/api/subtle/generateKey",
+            Some(json!({"algorithm": {"name": "RSASSA-PKCS1-v1_5"}, "extractable": false, "keyUsages": ["sign"]})),
+        )
+        .await;
         assert_eq!((st, e["error"].as_str()), (StatusCode::BAD_REQUEST, Some("NotSupportedError")));
 
-        let (st, pair) = call(&a, bot(), "POST", "/api/subtle/generateKey",
-            Some(json!({"algorithm": {"name": "ECDSA", "namedCurve": "P-256"}, "extractable": false, "keyUsages": ["sign", "verify"]}))).await;
+        let (st, pair) = call(
+            &a,
+            bot(),
+            "POST",
+            "/api/subtle/generateKey",
+            Some(json!({"algorithm": {"name": "ECDSA", "namedCurve": "P-256"}, "extractable": false, "keyUsages": ["sign", "verify"]})),
+        )
+        .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(pair["privateKey"]["id"], "slot-1");
         assert_eq!(pair["privateKey"]["extractable"], false);
@@ -356,19 +377,45 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         let sig = s["signature"].as_str().unwrap().to_string();
         assert_eq!(subtle::b64(&sig).unwrap().len(), 64, "raw r||s as WebCrypto returns");
-        let (_, v) = call(&a, bot(), "POST", "/api/subtle/verify", Some(json!({"algorithm": ecdsa, "key": "slot-1.pub", "signature": sig, "data": data}))).await;
+        let (_, v) = call(
+            &a,
+            bot(),
+            "POST",
+            "/api/subtle/verify",
+            Some(json!({"algorithm": ecdsa, "key": "slot-1.pub", "signature": sig, "data": data})),
+        )
+        .await;
         assert_eq!(v["valid"], true);
-        let (_, v) = call(&a, bot(), "POST", "/api/subtle/verify", Some(json!({"algorithm": ecdsa, "key": "slot-1", "signature": sig, "data": "aGVsbG9v"}))).await;
+        let (_, v) = call(
+            &a,
+            bot(),
+            "POST",
+            "/api/subtle/verify",
+            Some(json!({"algorithm": ecdsa, "key": "slot-1", "signature": sig, "data": "aGVsbG9v"})),
+        )
+        .await;
         assert_eq!(v["valid"], false);
 
-        let (st, csr) = call(&a, bot(), "POST", "/api/subtle/csr",
-            Some(json!({"key": "slot-1", "subject": {"commonName": "keybot"}, "subjectAltNames": {"dns": ["keybot.local"]}}))).await;
+        let (st, csr) = call(
+            &a,
+            bot(),
+            "POST",
+            "/api/subtle/csr",
+            Some(json!({"key": "slot-1", "subject": {"commonName": "keybot"}, "subjectAltNames": {"dns": ["keybot.local"]}})),
+        )
+        .await;
         assert_eq!(st, StatusCode::OK);
         assert!(csr["pem"].as_str().unwrap().contains("BEGIN CERTIFICATE REQUEST"));
 
         // A second key the policy does not let the bot sign with.
-        call(&a, bot(), "POST", "/api/subtle/generateKey",
-            Some(json!({"algorithm": {"name": "ECDSA", "namedCurve": "P-256"}, "extractable": false, "keyUsages": ["sign"]}))).await;
+        call(
+            &a,
+            bot(),
+            "POST",
+            "/api/subtle/generateKey",
+            Some(json!({"algorithm": {"name": "ECDSA", "namedCurve": "P-256"}, "extractable": false, "keyUsages": ["sign"]})),
+        )
+        .await;
         let (st, _) = call(&a, bot(), "POST", "/api/subtle/sign", Some(json!({"algorithm": ecdsa, "key": "slot-2", "data": data}))).await;
         assert_eq!(st, StatusCode::FORBIDDEN);
 
@@ -383,7 +430,14 @@ mod tests {
     }
 
     /// A request as the trusted proxy (or not) sends it, with headers.
-    async fn proxied(app: &AppState, proxy: bool, method: &str, path: &str, headers: &[(&str, &str)], body: Option<Value>) -> (StatusCode, Value) {
+    async fn proxied(
+        app: &AppState,
+        proxy: bool,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
         let mut req = Request::builder().method(method).uri(path);
         for (k, v) in headers {
             req = req.header(*k, *v);
@@ -392,11 +446,7 @@ mod tests {
             req = req.header("content-type", "application/json");
         }
         let mut req = req.body(body.map(|b| Body::from(b.to_string())).unwrap_or_default()).unwrap();
-        let conn = ConnInfo {
-            peer: "172.16.0.2:40000".parse().unwrap(),
-            device: None,
-            proxy: proxy.then(|| "traefik".to_string()),
-        };
+        let conn = ConnInfo { peer: "172.16.0.2:40000".parse().unwrap(), device: None, proxy: proxy.then(|| "traefik".to_string()) };
         req.extensions_mut().insert(conn);
         let r = router(app.clone()).oneshot(req).await.unwrap();
         let status = r.status();
@@ -529,10 +579,19 @@ mod tests {
     #[tokio::test]
     async fn a_foreign_page_cannot_use_a_browsers_client_certificate() {
         let a = app();
-        let ws = [("connection", "upgrade"), ("upgrade", "websocket"), ("sec-websocket-version", "13"), ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")];
-        let mut req = Request::builder().method("POST").uri("/api/telemetry").header("origin", "https://evil.example")
+        let ws = [
+            ("connection", "upgrade"),
+            ("upgrade", "websocket"),
+            ("sec-websocket-version", "13"),
+            ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        ];
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/api/telemetry")
+            .header("origin", "https://evil.example")
             .header("content-type", "application/json")
-            .body(Body::from(json!({"device_id": "sensor-7", "timestamp": "t", "data": {}}).to_string())).unwrap();
+            .body(Body::from(json!({"device_id": "sensor-7", "timestamp": "t", "data": {}}).to_string()))
+            .unwrap();
         req.extensions_mut().insert(ConnInfo { peer: "10.0.0.9:5000".parse().unwrap(), device: dev("sensor-7"), proxy: None });
         assert_eq!(router(a.clone()).oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN, "foreign POST");
 
@@ -547,7 +606,8 @@ mod tests {
         // Through the proxy, the forwarded certificate gets the same rule.
         let fwd = tls::testpki::traefik_header(&[&DEVICES.leaf("sensor-7")]);
         let hdr = [("x-forwarded-tls-client-cert", fwd.as_str()), ("origin", "https://evil.example")];
-        let (st, _) = proxied(&a, true, "POST", "/api/telemetry", &hdr, Some(json!({"device_id": "sensor-7", "timestamp": "t", "data": {}}))).await;
+        let (st, _) =
+            proxied(&a, true, "POST", "/api/telemetry", &hdr, Some(json!({"device_id": "sensor-7", "timestamp": "t", "data": {}}))).await;
         assert_eq!(st, StatusCode::FORBIDDEN, "foreign POST through the proxy");
 
         // A device client (no Origin) is unaffected, and so is a foreign GET.

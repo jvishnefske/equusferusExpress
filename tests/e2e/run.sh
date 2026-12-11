@@ -17,6 +17,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 work="$(mktemp -d)"
 pids=()
+# shellcheck disable=SC2329  # run by the EXIT trap below
 cleanup() {
   for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done
   wait 2>/dev/null || true
@@ -136,6 +137,7 @@ sleep 1
 
 echo "== equus-express on :$port"
 (cd "$root" && cargo build --quiet)
+bin="${CARGO_TARGET_DIR:-$root/target}/debug/equus-express"
 env -i PATH="$PATH" HOME="$HOME" SOFTHSM2_CONF="$SOFTHSM2_CONF" RUST_LOG="${RUST_LOG:-info,zenoh=warn}" \
   EQUUS_LISTEN="127.0.0.1:$port" EQUUS_PUBLIC_URL="https://localhost:$port" \
   EQUUS_TLS_CERT="$work/server.crt" EQUUS_TLS_KEY="$work/server.key" EQUUS_CLIENT_CA="$work/ca.crt" \
@@ -148,7 +150,8 @@ env -i PATH="$PATH" HOME="$HOME" SOFTHSM2_CONF="$SOFTHSM2_CONF" RUST_LOG="${RUST
   EQUUS_ZENOH_CONNECT="tcp/127.0.0.1:$zport" EQUUS_ROSBRIDGE_URL="ws://127.0.0.1:$ros" \
   EQUUS_PKCS11_MODULE="$module" EQUUS_PKCS11_TOKEN=equus-e2e EQUUS_PKCS11_PIN_FILE="$work/pin" \
   "${otlp_env[@]}" \
-  "$root/target/debug/equus-express" >server.log 2>&1 & pids+=($!)
+  ${LLVM_PROFILE_FILE:+"LLVM_PROFILE_FILE=$LLVM_PROFILE_FILE"} \
+  "$bin" >server.log 2>&1 & pids+=($!)
 for _ in $(seq 50); do
   grep -q "connected to zenohd" server.log 2>/dev/null && break
   sleep 0.2
@@ -220,7 +223,11 @@ if [[ -n "${E2E_REAL_PKI:-}" && -s tool-e2e.crt ]]; then
   openssl verify -CAfile mesh-ca/ca.crt tool-e2e.crt 2>&1 | sed 's/^/  openssl: /'
   openssl verify -CAfile mesh-ca/ca.crt tool-e2e.crt >/dev/null 2>&1 || rc=1
   a="$(openssl x509 -in tool-e2e.crt -noout -pubkey | openssl sha256)"; b="$(openssl pkey -in tool-e2e.key -pubout | openssl sha256)"
-  [[ "$a" == "$b" ]] && echo "  the certificate is for the tool's own key" || { echo "  FAIL the certificate is for another key"; rc=1; }
+  if [[ "$a" == "$b" ]]; then
+    echo "  the certificate is for the tool's own key"
+  else
+    echo "  FAIL the certificate is for another key"; rc=1
+  fi
   openssl x509 -in tool-e2e.crt -noout -subject -ext extendedKeyUsage 2>/dev/null | sed 's/^/  openssl: /'
 fi
 if [[ -s e2e.csr ]]; then

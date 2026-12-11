@@ -34,11 +34,7 @@ pub async fn handler(State(app): State<AppState>, p: Principal, req: Request) ->
     if matches!(p, Principal::Anonymous) {
         return Err(ApiError::Unauthenticated);
     }
-    let url = app
-        .cfg
-        .rosbridge
-        .clone()
-        .ok_or_else(|| ApiError::Unavailable("no rosbridge configured".into()))?;
+    let url = app.cfg.rosbridge.clone().ok_or_else(|| ApiError::Unavailable("no rosbridge configured".into()))?;
     tracing::info!(who = %p.label(), "ros websocket");
     ws::upgrade(req, move |ws| run(app, p, url, ws))
 }
@@ -55,15 +51,14 @@ fn status_error(id: Option<&Value>, msg: &str) -> Message {
 pub fn decide(app: &AppState, p: &Principal, v: &Value, served: &mut HashSet<String>) -> Result<(), String> {
     let op = v.get("op").and_then(Value::as_str).ok_or("no \"op\"")?;
     let name = |field: &str| {
-        v.get(field)
-            .and_then(Value::as_str)
-            .and_then(ros_resource)
-            .ok_or_else(|| format!("{op}: missing or invalid \"{field}\""))
+        v.get(field).and_then(Value::as_str).and_then(ros_resource).ok_or_else(|| format!("{op}: missing or invalid \"{field}\""))
     };
-    let check = |a: Action, r: String| app.check(p, a, &r).map_err(|e| match e {
-        ApiError::Forbidden(m) => m,
-        other => format!("{other:?}"),
-    });
+    let check = |a: Action, r: String| {
+        app.check(p, a, &r).map_err(|e| match e {
+            ApiError::Forbidden(m) => m,
+            other => format!("{other:?}"),
+        })
+    };
     match op {
         "advertise" | "publish" => check(Action::RosPublish, name("topic")?),
         "subscribe" => check(Action::RosSubscribe, name("topic")?),
@@ -123,14 +118,9 @@ async fn run(app: AppState, p: Principal, url: url::Url, client: Ws) {
         let to_client = to_client.clone();
         tokio::spawn(async move {
             while let Some(Ok(m)) = u_rx.next().await {
-                match m {
-                    Message::Text(_) | Message::Binary(_) => {
-                        if to_client.send(m).await.is_err() {
-                            break;
-                        }
-                    }
-                    Message::Close(_) => break,
-                    _ => {}
+                let forward = matches!(m, Message::Text(_) | Message::Binary(_));
+                if matches!(m, Message::Close(_)) || (forward && to_client.send(m).await.is_err()) {
+                    break;
                 }
             }
         })

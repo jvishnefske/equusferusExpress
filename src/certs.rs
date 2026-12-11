@@ -203,7 +203,10 @@ pub async fn signer_result(State(app): State<AppState>, p: Principal, body: Byte
             return if same {
                 Ok(((r.clone(), false), false))
             } else {
-                Err(Refusal::new(StatusCode::CONFLICT, format!("the request is {}; results are taken only for claimed (signing) requests", r.status)))
+                Err(Refusal::new(
+                    StatusCode::CONFLICT,
+                    format!("the request is {}; results are taken only for claimed (signing) requests", r.status),
+                ))
             };
         }
         match status {

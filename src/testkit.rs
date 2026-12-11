@@ -250,9 +250,15 @@ impl FakeIdp {
                     let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
                     me.calls.lock().unwrap().push((auth, body.clone()));
                     if *me.fail.lock().unwrap() {
-                        return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": "server_error", "error_description": "secret detail"})));
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::Json(json!({"error": "server_error", "error_description": "secret detail"})),
+                        );
                     }
-                    let token = url::form_urlencoded::parse(body.as_bytes()).find(|(k, _)| k == "token").map(|(_, v)| v.into_owned()).unwrap_or_default();
+                    let token = url::form_urlencoded::parse(body.as_bytes())
+                        .find(|(k, _)| k == "token")
+                        .map(|(_, v)| v.into_owned())
+                        .unwrap_or_default();
                     let claims = me.tokens.lock().unwrap().get(&token).cloned().unwrap_or_else(|| json!({"active": false}));
                     (StatusCode::OK, axum::Json(claims))
                 }

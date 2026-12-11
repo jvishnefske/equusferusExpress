@@ -69,12 +69,7 @@ pub fn tool_cn_ok(cn: &str) -> bool {
     let Some(id) = cn.strip_prefix("tool-") else { return false };
     let b = id.as_bytes();
     let alnum = |c: u8| c.is_ascii_digit() || c.is_ascii_lowercase();
-    !b.is_empty()
-        && b.len() <= 63
-        && b.iter().all(|&c| alnum(c) || c == b'-')
-        && alnum(b[0])
-        && alnum(b[b.len() - 1])
-        && !id.contains("--")
+    !b.is_empty() && b.len() <= 63 && b.iter().all(|&c| alnum(c) || c == b'-') && alnum(b[0]) && alnum(b[b.len() - 1]) && !id.contains("--")
 }
 
 /// A DNS name as a router certificate may carry it: 1 to 253 characters of
@@ -407,10 +402,18 @@ pub async fn enroll(
         let prior = app.requests.load()?.into_iter().find(|r| r.via.as_deref() == Some("mwctl") && r.request_id.as_deref() == Some(id));
         if let Some(p) = prior {
             let prior_profile = p.profile.as_deref().or_else(|| infer_profile(&p.identity));
-            if p.requested_by != who || p.identity != cn || p.csr_sha256.as_deref() != Some(&csr_hash) || prior_profile != Some(plan.profile) {
+            if p.requested_by != who
+                || p.identity != cn
+                || p.csr_sha256.as_deref() != Some(&csr_hash)
+                || prior_profile != Some(plan.profile)
+            {
                 return Err(Refusal::new(StatusCode::CONFLICT, "request_id was already used for a different enrolment"));
             }
-            app.journal.record(&who, "enroll_repeated", json!({"rid": p.rid, "identity": p.identity, "profile": prior_profile, "serial": p.serial}));
+            app.journal.record(
+                &who,
+                "enroll_repeated",
+                json!({"rid": p.rid, "identity": p.identity, "profile": prior_profile, "serial": p.serial}),
+            );
             return Ok(no_store(json!({"certificate": p.certificate, "ca": ca, "serial": p.serial})));
         }
         if !app.enroll.in_flight.lock().unwrap_or_else(|p| p.into_inner()).insert(id.clone()) {
@@ -451,7 +454,11 @@ pub async fn enroll(
     };
     // The certificate exists now: record that first, then the request
     // list, and hand the certificate back even if the list cannot be saved.
-    app.journal.record(&who, "cert_enrolled", json!({"rid": rec.rid, "identity": rec.identity, "profile": plan.profile, "serial": serial, "via": "mwctl"}));
+    app.journal.record(
+        &who,
+        "cert_enrolled",
+        json!({"rid": rec.rid, "identity": rec.identity, "profile": plan.profile, "serial": serial, "via": "mwctl"}),
+    );
     let rid = rec.rid.clone();
     if let Err(e) = app.requests.update(|l| {
         l.push(rec);
@@ -478,7 +485,14 @@ mod tests {
     #[test]
     fn the_node_profile_takes_exactly_a_board_name() {
         assert!(node_cn_ok("kd240-0123456789abcdef"));
-        for bad in ["kd240-0123456789abcde", "kd240-0123456789abcdef0", "kd240-0123456789ABCDEF", "kd240-0123456789abcdeg", "kd241-0123456789abcdef", ""] {
+        for bad in [
+            "kd240-0123456789abcde",
+            "kd240-0123456789abcdef0",
+            "kd240-0123456789ABCDEF",
+            "kd240-0123456789abcdeg",
+            "kd241-0123456789abcdef",
+            "",
+        ] {
             assert!(!node_cn_ok(bad), "{bad}");
         }
         assert_eq!(plan(&json!({"cn": "kd240-0123456789abcdef"}), &[]).unwrap(), Plan { profile: "node", sans: None });
@@ -493,7 +507,9 @@ mod tests {
             assert!(tool_cn_ok(ok), "{ok}");
             assert_eq!(plan(&json!({"cn": ok}), &[]).unwrap().profile, "tool");
         }
-        for bad in ["tool-", "tool-a-", "tool--a", "tool-a--b", "tool-A", "tool-a_b", "tool-a.b", "tool", &format!("tool-{}", "a".repeat(64))] {
+        for bad in
+            ["tool-", "tool-a-", "tool--a", "tool-a--b", "tool-A", "tool-a_b", "tool-a.b", "tool", &format!("tool-{}", "a".repeat(64))]
+        {
             assert!(!tool_cn_ok(bad), "{bad}");
         }
         assert_eq!(refused(json!({"cn": "tool-a--b", "profile": "tool"}), &[]).0, 400);
@@ -502,24 +518,34 @@ mod tests {
 
     #[test]
     fn an_unknown_profile_is_refused_and_the_router_profile_is_never_inferred() {
-        assert_eq!(refused(json!({"cn": "tool-a", "profile": "admin"}), &names()), (400, "profile must be one of node, tool, router".into()));
+        assert_eq!(
+            refused(json!({"cn": "tool-a", "profile": "admin"}), &names()),
+            (400, "profile must be one of node, tool, router".into())
+        );
         assert_eq!(refused(json!({"cn": "tool-a", "profile": 7}), &names()).0, 400);
         // A router name asked for without the profile is not a client CN.
         assert_eq!(refused(json!({"cn": "mesh.example.com"}), &names()).0, 400);
         // `tool-router` is both a router name and a tool CN: unnamed, it is a tool.
         assert_eq!(plan(&json!({"cn": "tool-router"}), &names()).unwrap(), Plan { profile: "tool", sans: None });
         assert_eq!(refused(json!({"cn": ["tool-laptop"]}), &names()), (400, "cn must be a string".into()));
-        assert_eq!(refused(json!({"cn": "tool-a", "dns": ["a.example.com"]}), &names()), (400, "dns belongs to the router profile only".into()));
+        assert_eq!(
+            refused(json!({"cn": "tool-a", "dns": ["a.example.com"]}), &names()),
+            (400, "dns belongs to the router profile only".into())
+        );
     }
 
     #[test]
     fn the_router_profile_issues_only_for_allowlisted_names_cn_first() {
         let p = plan(&json!({"cn": "mesh.example.com", "profile": "router"}), &names()).unwrap();
         assert_eq!(p, Plan { profile: "router", sans: Some(vec!["mesh.example.com".into()]) });
-        let p = plan(&json!({"cn": "mesh.example.com", "profile": "router", "dns": ["router.example.com", "mesh.example.com"]}), &names()).unwrap();
+        let p = plan(&json!({"cn": "mesh.example.com", "profile": "router", "dns": ["router.example.com", "mesh.example.com"]}), &names())
+            .unwrap();
         assert_eq!(p.sans.unwrap(), ["mesh.example.com", "router.example.com"]);
 
-        assert_eq!(refused(json!({"cn": "other.example.com", "profile": "router"}), &names()), (403, "other.example.com is not one of this server's router names".into()));
+        assert_eq!(
+            refused(json!({"cn": "other.example.com", "profile": "router"}), &names()),
+            (403, "other.example.com is not one of this server's router names".into())
+        );
         assert_eq!(refused(json!({"cn": "mesh.example.com", "profile": "router", "dns": ["evil.example.com"]}), &names()).0, 403);
         // Refused outright while the list is empty.
         assert_eq!(refused(json!({"cn": "mesh.example.com", "profile": "router"}), &[]).0, 403);
@@ -544,7 +570,10 @@ mod tests {
     fn the_ca_tool_gets_client_or_server_arguments() {
         let (ca, csr, out) = (Path::new("/ca.pem"), Path::new("/t/board.csr"), Path::new("/t/board.crt"));
         let s = |v: Vec<std::ffi::OsString>| v.into_iter().map(|x| x.into_string().unwrap()).collect::<Vec<_>>();
-        assert_eq!(s(pki_args("zenoh-ca", ca, csr, out, "tool-a", None)), ["client", "--key", "zenoh-ca", "/ca.pem", "/t/board.csr", "tool-a", "/t/board.crt"]);
+        assert_eq!(
+            s(pki_args("zenoh-ca", ca, csr, out, "tool-a", None)),
+            ["client", "--key", "zenoh-ca", "/ca.pem", "/t/board.csr", "tool-a", "/t/board.crt"]
+        );
         let sans = vec!["mesh.example.com".to_string(), "router.example.com".to_string()];
         assert_eq!(
             s(pki_args("zenoh-ca", ca, csr, out, "mesh.example.com", Some(&sans))),
@@ -603,7 +632,13 @@ mod tests {
     #[test]
     fn bodies_and_pem_blocks_are_checked_for_shape() {
         assert!(json_object(b"{\"cn\": \"x\"}").is_ok());
-        for (body, msg) in [(&b"[]"[..], "the body must be a JSON object"), (b"null", "the body must be a JSON object"), (b"7", "the body must be a JSON object"), (b"{", "bad body"), (b"", "bad body")] {
+        for (body, msg) in [
+            (&b"[]"[..], "the body must be a JSON object"),
+            (b"null", "the body must be a JSON object"),
+            (b"7", "the body must be a JSON object"),
+            (b"{", "bad body"),
+            (b"", "bad body"),
+        ] {
             let r = json_object(body).unwrap_err();
             assert_eq!((r.0.as_u16(), r.1.as_str()), (400, msg));
         }

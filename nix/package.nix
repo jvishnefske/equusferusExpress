@@ -8,13 +8,14 @@ rustPlatform.buildRustPackage {
 
   src = lib.fileset.toSource {
     root = ../.;
-    fileset = lib.fileset.unions [ ../Cargo.toml ../Cargo.lock ../src ../static ];
+    # design.md and the end-to-end client are read by the traceability test.
+    fileset = lib.fileset.unions [ ../Cargo.toml ../Cargo.lock ../rustfmt.toml ../src ../static ../design.md ../tests/e2e/client.py ];
   };
 
   cargoLock = {
     lockFile = ../Cargo.lock;
     outputHashes = {
-      "middleware-26.11.21" = "sha256-sb2ehxujGKFU/8jA7YxtmlDsi+Cik52oOpC3BW7MbVU=";
+      "middleware-26.11.21" = "sha256-XcFVWlPAt+IJd3jfMqNLwtFh4d6qLF5tn6Gdyv63vbk=";
     };
   };
 

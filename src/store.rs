@@ -114,11 +114,9 @@ pub enum StoreError {
 impl std::fmt::Display for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            StoreError::Corrupt(p) => write!(
-                f,
-                "{} is not a JSON array of requests; refusing to use or overwrite it (repair or move it by hand)",
-                p.display()
-            ),
+            StoreError::Corrupt(p) => {
+                write!(f, "{} is not a JSON array of requests; refusing to use or overwrite it (repair or move it by hand)", p.display())
+            }
             StoreError::Io(p, e) => write!(f, "{}: {e}", p.display()),
         }
     }
@@ -163,10 +161,7 @@ impl Requests {
 
     /// Reads the list, lets `f` change it, and saves it when `f` says so
     /// (`Ok((value, true))`). One writer at a time.
-    pub fn update<T, E: From<StoreError>>(
-        &self,
-        f: impl FnOnce(&mut Vec<CertRequest>) -> Result<(T, bool), E>,
-    ) -> Result<T, E> {
+    pub fn update<T, E: From<StoreError>>(&self, f: impl FnOnce(&mut Vec<CertRequest>) -> Result<(T, bool), E>) -> Result<T, E> {
         let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         let mut list = self.read()?;
         let (value, changed) = f(&mut list)?;
@@ -189,11 +184,7 @@ const RECENT: usize = 500;
 
 impl Journal {
     pub fn file(dir: &Path, max_bytes: u64) -> Journal {
-        Journal {
-            path: Some(dir.join("audit.log")),
-            max_bytes,
-            recent: Mutex::new(VecDeque::new()),
-        }
+        Journal { path: Some(dir.join("audit.log")), max_bytes, recent: Mutex::new(VecDeque::new()) }
     }
 
     /// Appends `{at, who, action, ...detail}`. A journal that cannot be
@@ -306,7 +297,9 @@ mod tests {
         assert!(is_uuid(&u), "{u}");
         assert_eq!(&u[14..15], "4");
         assert_ne!(u, uuid());
-        for bad in ["", "ABCDEF00-0000-4000-8000-000000000000", "abcdef00-0000-4000-8000-00000000000", "abcdef00_0000-4000-8000-000000000000"] {
+        for bad in
+            ["", "ABCDEF00-0000-4000-8000-000000000000", "abcdef00-0000-4000-8000-00000000000", "abcdef00_0000-4000-8000-000000000000"]
+        {
             assert!(!is_uuid(bad), "{bad}");
         }
     }
@@ -366,7 +359,10 @@ mod tests {
         assert!(old.exists(), "moved aside at the limit");
         assert!(std::fs::metadata(&log).unwrap().len() < 400);
         let line: Value = serde_json::from_str(std::fs::read_to_string(&log).unwrap().lines().last().unwrap()).unwrap();
-        assert_eq!((line["who"].as_str(), line["action"].as_str(), line["rid"].as_str()), (Some("owner@example.com"), Some("cert_requested"), Some("r9")));
+        assert_eq!(
+            (line["who"].as_str(), line["action"].as_str(), line["rid"].as_str()),
+            (Some("owner@example.com"), Some("cert_requested"), Some("r9"))
+        );
         assert!(line["at"].as_str().unwrap().ends_with('Z'));
         assert_eq!(j.recent(3).len(), 3);
         assert_eq!(j.recent(1)[0]["rid"], "r9");

@@ -1,17 +1,15 @@
-# Equus Express 🐎
+# equus-express
 
-**Automation Engineers, are you tired of the complexity of managing and monitoring your custom industrial devices running critical batch processes?** ⚙️
+One Rust server on one TLS port for a fleet of devices and the people who
+run it. Devices present client certificates, people sign in with OpenID
+Connect, tools send bearer tokens, and every request is decided by one
+policy and recorded.
 
-Equus Express gives devices and people one secure front door. Take control of your industrial IoT deployment with confidence. ✨
+[![Build](https://github.com/jvishnefske/equusferusExpress/actions/workflows/build.yml/badge.svg)](https://github.com/jvishnefske/equusferusExpress/actions/workflows/build.yml)
+[![OCI image](https://github.com/jvishnefske/equusferusExpress/actions/workflows/oci.yml/badge.svg)](https://github.com/jvishnefske/equusferusExpress/actions/workflows/oci.yml)
 
-## Badges
-
-[![Docker](https://github.com/jvishnefske/equusExpress/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/jvishnefske/equusExpress/actions/workflows/docker-publish.yml)
-[![Docker](https://github.com/jvishnefske/equusExpress/actions/workflows/build.yml/badge.svg)](https://github.com/jvishnefske/equusExpress/actions/workflows/build.yml)
-[![SonarCloud Quality Gate](https://sonarcloud.io/api/project_badges/measure?project=jvishnefske_equusExpress&metric=coverage)](https://sonarcloud.io/component_measures?id=jvishnefske_equusExpress&metric=coverage)
-[![SonarCloud Quality Gate](https://sonarcloud.io/api/project_badges/measure?project=jvishnefske_equusExpress&metric=security_rating)](https://sonarcloud.io/component_measures?metric=Security&id=jvishnefske_equusExpress)
-[![SonarCloud Quality Gate](https://sonarcloud.io/api/project_badges/measure?project=jvishnefske_equusExpress&metric=ncloc)](https://sonarcloud.io/dashboard?id=jvishnefske_equusExpress)
-[![SonarCloud Quality Gate](https://sonarcloud.io/api/project_badges/measure?project=jvishnefske_equusExpress&metric=vulnerabilities)](https://sonarcloud.io/dashboard?id=jvishnefske_equusExpress)
+The requirements, each with the test that holds it, are in
+[design.md](design.md).
 
 ## What it is
 
@@ -50,6 +48,11 @@ Equus Express gives devices and people one secure front door. Take control of yo
   name, unit and time. equus-express exports them as OpenTelemetry metrics
   over OTLP to Grafana (through Alloy, a collector, or Grafana Cloud), with
   the device named by its certificate, and shows the latest on `/admin`.
+* **The owner's console.** Certificate requests that a signer elsewhere
+  fulfils, mesh enrolment for boards and operator tools (`mwctl enroll`),
+  a view of the message broker, and Prometheus metrics. The server holds no
+  CA key: a signer claims queued requests, and enrolment runs the CA tool,
+  whose key is in a PKCS#11 token.
 
 ## Settings
 
@@ -80,12 +83,31 @@ deployment.
 | `EQUUS_OTLP_ENDPOINT` | off | where SenML readings go as OTLP/HTTP metrics, e.g. `http://alloy:4318` (`/v1/metrics` is added) |
 | `EQUUS_OTLP_HEADERS` | — | headers for it, `key=value,key=value` with URL-encoded values (as `OTEL_EXPORTER_OTLP_HEADERS`), e.g. `Authorization=Basic%20...` |
 | `EQUUS_DB` | `/var/lib/equus-express/equus.db` | the device registry (SQLite) |
+| `EQUUS_DATA_DIR` | the directory of `EQUUS_DB` | where the console keeps `requests.json` and `audit.log` |
+| `EQUUS_AUDIT_MAX_BYTES` | `10485760` | `audit.log` moves to `audit.log.1` at this size |
+| `EQUUS_SIGNER_TOKEN_FILE` (or `_TOKEN`) | off | the certificate signer's bearer token; its holder is `service:signer` in the policy |
+| `EQUUS_METRICS_TOKEN_FILE` (or `_TOKEN`) | off | the bearer token Prometheus scrapes `/metrics` with; its holder is `service:metrics` |
+| `EQUUS_MW_PKI_BIN`, `EQUUS_MW_PKI_KEY`, `EQUUS_MW_PKI_CA` | off | enrolment's CA tool (`mw-pki`), the CA key's label on its token, and the CA certificate (PEM). Until all three are set `/api/enroll` answers 503 |
+| `PKCS11_MODULE`, `PKCS11_TOKEN`, `MW_PKI_PIN`, `SOFTHSM2_CONF`, `TPM2_PKCS11_STORE`, `TPM2_PKCS11_TCTI`, `TPM2_PKCS11_BACKEND`, `TPM2_PKCS11_LOG_LEVEL`, `TPM2TOOLS_TCTI`, `TSS2_LOG` | — | the CA tool's own token settings. They are passed to it and to nothing else; besides `PATH` and `HOME` it gets nothing of the server's environment |
+| `EQUUS_ENROLL_CLIENT_ID` | `mwctl` | the client an enrolment token must have been issued to |
+| `EQUUS_ENROLL_AUDIENCE` | the OIDC client id | the audience an enrolment token must carry |
+| `EQUUS_ENROLL_RATE_BURST`, `EQUUS_ENROLL_RATE_PER_MIN` | `10`, `10` | enrolment attempts per client address: a burst, then a steady rate |
+| `EQUUS_ROUTER_NAMES` | empty | the DNS names a `router` certificate may carry, comma-separated; empty refuses the profile |
+| `EQUUS_TRUSTED_PROXY` | empty | addresses or CIDRs of a reverse proxy. Only a request from one of them has its client address taken from the rightmost `X-Forwarded-For` entry. Leave it empty unless every request arrives through that proxy |
+| `EQUUS_NATS_MONITOR_URL` | off | a NATS server's monitoring port (`http://nats:8222`), for the broker view and the `pubsub_*` metrics |
+| `EQUUS_GRAFANA_URL`, `EQUUS_GRAFANA_DASHBOARD` | off | a Grafana whose dashboard panels 1 to 4 the page embeds; its origin is the only one the page may frame |
 
 Register the client with your issuer with redirect URI
-`<EQUUS_PUBLIC_URL>/auth/callback`. A login is bound to the browser that
-started it (a short-lived HttpOnly cookie), so a callback replayed into
-another browser is refused, and the page it returns to must be a path on
-this server. Bearer tokens must be JWTs signed with an
+`<EQUUS_PUBLIC_URL>/auth/callback`. Sign-in is whatever the issuer offers
+(passkeys, another provider); this server has no password form. A login is
+bound to the browser that started it (a short-lived HttpOnly cookie), so a
+callback replayed into another browser is refused, and the page it returns
+to must be a path on this server. The ID token's signature, issuer,
+audience, expiry, authorized party and nonce are checked. When the issuer
+refuses the request itself, the page names the error code
+("Sign-in was refused by the identity provider (invalid_scope)") and never
+the issuer's description, which arrives through the browser. Sessions are
+kept in memory: a restart signs everyone out. Bearer tokens must be JWTs signed with an
 asymmetric algorithm (RS\*, PS\*, ES256/384, EdDSA); opaque access tokens and
 HMAC-signed tokens are refused.
 
@@ -93,8 +115,8 @@ HMAC-signed tokens are refused.
 
 ```toml
 [[grant]]
-who = ["group:equus-admins"]          # *, anonymous, device:<glob>, user:<sub>, email:<glob>, group:<name>
-roles = ["admin", "keys-admin"]       # admin, keys, keys-admin, device
+who = ["group:equus-admins"]          # *, anonymous, device:<glob>, user:<sub>, email:<glob>, group:<name>, service:<name>
+roles = ["admin", "keys-admin", "enroll"]   # admin, keys, keys-admin, device, enroll, signer, metrics
 key_sign = ["slot-*"]                 # which token keys they may sign with
 zenoh_put = ["**"]                    # key expressions
 zenoh_sub = ["**"]
@@ -110,10 +132,21 @@ roles = ["device"]
 zenoh_put = ["devices/${device}/**"]  # ${device}: the caller's certificate CN
 zenoh_sub = ["devices/${device}/cmd/**"]
 
+[[grant]]                             # this server's own bearer tokens
+who = ["service:signer"]
+roles = ["signer"]
+
+[[grant]]
+who = ["service:metrics"]
+roles = ["metrics"]
+
 [[deny]]                              # a deny wins over every grant
 who = ["*"]
 zenoh_put = ["@/**"]
 ```
+
+`*` is any device or person. It does not cover `service:` identities: a
+machine token gets only what a rule names it for.
 
 A grant covers a request when its key expression *includes* all of it, so
 subscribing to `a/**` needs a grant that includes `a/**`, not merely `a/b`.
@@ -126,6 +159,113 @@ apply, and a deny reads it as any segment, so a crafted name can neither
 widen a grant nor slip a deny. `email:` rules match only an address the
 issuer marks `email_verified: true`. A worked example is in
 `deploy/policy.example.toml`.
+
+## The owner's console
+
+| endpoint | what it does | needs |
+|---|---|---|
+| `GET /admin` | the page | role `admin` |
+| `POST /api/certs` | queue a client-certificate request, `{identity, csr}` (same-origin JSON) | role `admin` |
+| `GET /api/certs` | every request with requester, time, status and serial; never the request's bytes or the certificate | role `admin` |
+| `GET /api/certs/<rid>/cert.pem` | an issued certificate | role `admin` |
+| `POST /api/certs/<rid>/cancel` | give up on a `pending` or `signing` request; it becomes `failed` | role `admin` |
+| `GET /api/signer/pending`, `POST /api/signer/claim`, `POST /api/signer/result` | the signer's side of the queue | role `signer` (`service:signer`) |
+| `POST /api/enroll` | mesh enrolment, `{cn, csr, profile?, dns?, request_id?}`; answers `{certificate, ca, serial}` | an operator's token (below) and role `enroll` |
+| `GET /api/channels` | the broker's connections and totals, from NATS `/varz` and `/connz` | role `admin` |
+| `GET /metrics` | Prometheus text | role `metrics` (`service:metrics`) |
+| `GET /api/admin/journal` | the newest lines of `audit.log` | role `admin` |
+| `POST /logout` | sign out; a same-origin POST (`GET` answers 405) | — |
+| `GET /healthz` | `ok` | — |
+
+Errors on these routes are `{"error": "<what went wrong>"}`.
+
+### Certificate requests and the signer
+
+The owner makes a key and a request on their own machine (the subject is
+exactly `CN=<identity>`, no extensions) and queues the request: `pending`.
+A signer that holds the CA key somewhere else polls `pending`, **claims** a
+request (`signing`; only the claim hands out the request), signs it, and
+posts the result: `issued` with the certificate and its serial, or `failed`
+with the reason.
+
+Each request is signed at most once. It leaves `pending` before the signer
+signs, and a request in `signing` never goes back by itself, because that
+could issue twice. The owner cancels it on the page after checking the
+signer; a late result is then refused, and a new request for the identity
+can be queued. A repeat of a result the server already took is
+acknowledged, so a signer whose answer was lost can retry safely.
+
+A `requests.json` that does not parse is never replaced: every request
+that needs it answers 500 and the log names the file, until it is repaired
+by hand.
+
+### Enrolment
+
+`mwctl enroll` (from [middleware](https://github.com/jvishnefske/middleware))
+sends a board's or a tool's certificate request with the operator's bearer
+token and gets the certificate back at once:
+
+```sh
+export MW_AUTH_ISSUER=https://auth.example.com/realms/fleet
+export MW_ADMIN_URL=https://equus.example.com
+mwctl auth login                 # once: a URL and a code to approve in a browser
+mwctl enroll --profile tool --cn tool-laptop --p256 tool.key --out-dir tls/
+```
+
+The token is checked with the issuer's introspection endpoint, as this
+server's client. It must be active, from this issuer, issued to
+`EQUUS_ENROLL_CLIENT_ID`, carry the audience `EQUUS_ENROLL_AUDIENCE`, and
+belong to an account the policy gives the `enroll` role. Asking the issuer,
+rather than only checking the signature, is what makes a signed-out or
+revoked token stop working.
+
+| `profile` | CN | issued with |
+|---|---|---|
+| `node` | `kd240-<id>`, the id exactly 16 lowercase hex digits | `mw-pki client` (clientAuth) |
+| `tool` | `tool-<id>`, the id 1 to 63 of `[a-z0-9-]` starting with `[a-z0-9]`, no trailing and no doubled dash | `mw-pki client` (clientAuth) |
+| `router` | a DNS name in `EQUUS_ROUTER_NAMES` | `mw-pki server` (serverAuth), the CN first in the SAN list |
+
+Left out, `profile` is inferred from the CN (`kd240-…` is `node`,
+`tool-…` is `tool`). `router` is never inferred. Its SANs come from `dns`,
+an array of 1 to 8 DNS names (left out, `[cn]`); each is checked as a DNS
+name before it is compared with the allowlist, so a malformed `dns` is a
+400 and a well-formed name outside the list is a 403. The CN rules are the
+CA tool's own, so a name accepted here is not refused there.
+
+`request_id` is a lowercase UUID the client makes once and reuses when it
+retries. If an enrolment with that id already issued for the same account,
+CN, request and profile, the stored answer comes back and nothing is signed
+again; the same id for anything else is a 409.
+
+The server does not sign. It runs the CA tool with the request in a private
+directory, one signing at a time, and the tool sets every field of the
+certificate and keeps only the request's public key. The tool's stderr goes
+to the server log, never to the client (the answer is a 422).
+
+The endpoint is reachable without a session, so each client address gets
+`EQUUS_ENROLL_RATE_BURST` attempts and then `EQUUS_ENROLL_RATE_PER_MIN` a
+minute; past that it answers 429 before the issuer is asked. A refusal of
+an inactive or unknown token goes to the server log only; a real token
+that is refused, an issued certificate (`cert_enrolled`, with the CN, the
+profile and the serial) and a refusal by the CA (`enroll_failed`) are
+lines in `audit.log`.
+
+### Metrics
+
+`/metrics` has the certificate request counts (`admin_cert_requests` by
+status), the broker's totals and per-identity counts when
+`EQUUS_NATS_MONITOR_URL` is set (`pubsub_up`, `pubsub_connections`,
+`pubsub_in_msgs_total`, `pubsub_identity_connections{identity=…}` and so
+on), and the server's own counters (`equus_policy_decisions_total`,
+`equus_websockets`, `equus_zenoh_connected`, `equus_otlp_points_total`).
+
+```yaml
+scrape_configs:
+  - job_name: equus-express
+    scheme: https
+    authorization: { type: Bearer, credentials_file: /etc/prometheus/equus.token }
+    static_configs: [{ targets: ["equus.example.com:8443"] }]
+```
 
 ## The terminated WebSockets
 
@@ -349,8 +489,10 @@ proxy without this setup: equus-express would see every device as anonymous.
 ## Build and test
 
 ```sh
-cargo test                # unit and router tests (in-memory chip and database)
+cargo test                # unit, router and contract tests (in-memory chip and database)
 tests/e2e/run.sh          # one live port: SoftHSM, zenohd, a rosbridge stand-in, a test OIDC provider
+scripts/coverage.sh 88    # line coverage of both together, against the floor CI holds
+cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings
 
 nix build                 # the server (the build runs the tests)
 nix build .#image         # the OCI image (docker-archive): docker load -i result
@@ -370,7 +512,9 @@ needs openssl, SoftHSM, Python with `websockets` and `cryptography`, and
 devices through Traefik forwarding their certificates, and checks that a
 forged header gets nowhere; with `otelcol-contrib` (`OTELCOL=...`) a real
 OpenTelemetry Collector receives the SenML readings and the run checks
-what it got. It signs in through the test provider, uses the
+what it got; with the mesh CA tools (`MW_PKI=...` and `MWCTL=...`, from
+middleware) enrolment signs with a CA key made on a second SoftHSM token
+and the run verifies the certificate against that CA. It signs in through the test provider, uses the
 device certificate and bearer tokens, drives the key API (and checks the CSR
 with openssl), and checks that the Zenoh and ROS policies let through what
 they grant and nothing else.

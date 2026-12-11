@@ -342,12 +342,7 @@ impl Config {
                 }),
                 None => None,
             },
-            pkcs11: Pkcs11Config {
-                module: required("EQUUS_PKCS11_MODULE")?.into(),
-                token: var("EQUUS_PKCS11_TOKEN"),
-                pin,
-                so_pin,
-            },
+            pkcs11: Pkcs11Config { module: required("EQUUS_PKCS11_MODULE")?.into(), token: var("EQUUS_PKCS11_TOKEN"), pin, so_pin },
         })
     }
 }

@@ -257,14 +257,20 @@ fn key_match(pat: &str, p: &Principal, resource: &str, m: Match) -> bool {
     let unfillable = m == Match::Intersects;
     let mut filled = pat.to_string();
     for (ph, value) in [
-        ("${device}", match p {
-            Principal::Device(d) => Some(d.id.as_str()),
-            _ => None,
-        }),
-        ("${user}", match p {
-            Principal::User(u) => Some(u.sub.as_str()),
-            _ => None,
-        }),
+        (
+            "${device}",
+            match p {
+                Principal::Device(d) => Some(d.id.as_str()),
+                _ => None,
+            },
+        ),
+        (
+            "${user}",
+            match p {
+                Principal::User(u) => Some(u.sub.as_str()),
+                _ => None,
+            },
+        ),
     ] {
         if filled.contains(ph) {
             match value {
@@ -375,13 +381,7 @@ mod tests {
     use crate::identity::{Device, User};
 
     fn device(id: &str) -> Principal {
-        Principal::Device(Device {
-            id: id.into(),
-            subject: format!("CN={id}"),
-            fingerprint: "00".into(),
-            sans: vec![],
-            spki_der: vec![],
-        })
+        Principal::Device(Device { id: id.into(), subject: format!("CN={id}"), fingerprint: "00".into(), sans: vec![], spki_der: vec![] })
     }
 
     fn user(sub: &str, email: &str, groups: &[&str]) -> Principal {
