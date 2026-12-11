@@ -134,7 +134,7 @@ def browser_login():
     # A forged callback: someone else's code, in a browser that did not start it.
     _, _, _, stolen = start()
     s, _, _ = call("GET", stolen)
-    check("a callback without the login cookie is refused (login CSRF)", s == 403, s)
+    check("a callback without the login cookie is refused (login CSRF)", s == 400, s)
     s, h, _ = call("GET", callback, headers={"cookie": login})
     cookie, attrs = set_cookie(h, "equus_session")
     check("the callback sets an HttpOnly session cookie", s in (302, 303, 307) and cookie and "HttpOnly" in attrs, h)
@@ -365,6 +365,79 @@ def sensors(admin):
     check("device.id is the certificate's, not the pack's base name", seen.get("equus.sensor.temperature", (0, 0, 0))[2] == "sensor-7", seen)
 
 
+def console(cookie):
+    print("the owner's console: certificate requests, the signer, enrolment, metrics")
+    page = {"cookie": cookie, "origin": ORIGIN}
+    signer = {"authorization": "Bearer " + open(f"{D}/signer.token").read().strip()}
+    scraper = {"authorization": "Bearer " + open(f"{D}/metrics.token").read().strip()}
+    csr = open(f"{D}/console.csr").read()
+
+    s, _, j = call("POST", "/api/certs", body={"identity": "console-1", "csr": csr}, headers=page)
+    check("the owner queues a certificate request", s == 201 and j.get("status") == "pending", j)
+    rid = j.get("rid", "")
+    s, _, _ = call("POST", "/api/certs", body={"identity": "console-2", "csr": csr}, headers={"cookie": cookie})
+    check("but not from another site (no Origin)", s == 403, s)
+    s, _, j = call("GET", "/api/signer/pending", headers=signer)
+    check("the signer sees it waiting, without the request", s == 200 and j == [{"rid": rid, "identity": "console-1"}], j)
+    s, _, _ = call("GET", "/api/signer/pending", headers=scraper)
+    check("the scraper's token is not the signer's", s == 403, s)
+    s, _, _ = call("GET", "/api/signer/pending", headers=page)
+    check("nor is the owner's session", s == 403, s)
+    s, _, j = call("POST", "/api/signer/claim", body={"rid": rid}, headers=signer)
+    check("the claim hands out the request", s == 200 and j.get("csr", "").strip() == csr.strip(), j)
+    s, _, _ = call("POST", "/api/signer/claim", body={"rid": rid}, headers=signer)
+    check("a second claim is refused", s == 409, s)
+    cert = open(f"{D}/sensor-7.crt").read()  # any certificate: the console stores what the signer posts
+    s, _, j = call("POST", "/api/signer/result", body={"rid": rid, "status": "issued", "certificate": cert, "serial": "0A"}, headers=signer)
+    check("the signer posts the certificate", s == 200 and j.get("status") == "issued", j)
+    s, h, body = call("GET", f"/api/certs/{rid}/cert.pem", headers=page)
+    check("the owner downloads it", s == 200 and body.strip() == cert.strip() and "console-1.crt" in h.get("content-disposition", ""), s)
+
+    # Enrolment: an operator's token from the enrolment client, checked by introspection.
+    def operator(user="admin", azp="mwctl", aud="equus-admin"):
+        _, _, j = call("GET", f"/issue?user={user}&aud={aud}&azp={azp}", host="127.0.0.1", port=IDP)
+        return j["access_token"]
+    tool_csr = open(f"{D}/tool-e2e.csr").read()
+    body = {"cn": "tool-e2e", "csr": tool_csr, "profile": "tool", "request_id": "0123abcd-0123-4abc-8abc-0123456789ab"}
+    token = operator()
+    s, _, j = call("POST", "/api/enroll", body=body, headers={"authorization": f"Bearer {token}"})
+    check("an operator enrols a tool certificate", s == 200 and "BEGIN CERTIFICATE" in j.get("certificate", "") and j.get("ca") and j.get("serial"), j)
+    if s == 200:
+        open(f"{D}/tool-e2e.crt", "w").write(j["certificate"])
+        open(f"{D}/tool-e2e.ca", "w").write(j["ca"])
+    s, _, again = call("POST", "/api/enroll", body=body, headers={"authorization": f"Bearer {token}"})
+    check("a retry with the same request_id gets the same certificate", s == 200 and again == j, s)
+    s, _, _ = call("POST", "/api/enroll", body={**body, "cn": "tool-other"}, headers={"authorization": f"Bearer {token}"})
+    check("the same request_id for another name is a conflict", s == 409, s)
+    for name, tok, want in [("a reader", operator("reader"), "this account may not enrol boards"),
+                            ("a token from another client", operator(azp="equus-admin"), "the token is not from client mwctl"),
+                            ("a token for another audience", operator(aud="equus"), "the token is not meant for equus-admin")]:
+        s, _, e = call("POST", "/api/enroll", body=body, headers={"authorization": f"Bearer {tok}"})
+        check(f"{name} may not enrol", s == 403 and e.get("error") == want, e)
+    call("GET", f"/revoke?token={quote(token)}", host="127.0.0.1", port=IDP)
+    s, _, e = call("POST", "/api/enroll", body=body, headers={"authorization": f"Bearer {token}"})
+    check("a token whose session ended is refused, though its signature still verifies", s == 403 and e.get("error") == "the token is not active", e)
+    s, _, e = call("POST", "/api/enroll", body={"cn": "kd240-xyz", "csr": tool_csr}, headers={"authorization": f"Bearer {operator()}"})
+    check("a board name that is not kd240-<16 hex> is refused", s == 400, e)
+
+    s, h, text = call("GET", "/metrics", headers=scraper)
+    check("Prometheus scrapes the request counts", s == 200 and 'admin_cert_requests{status="issued"} 2' in text and h.get("content-type", "").startswith("text/plain"), text)
+    s, _, _ = call("GET", "/metrics")
+    check("not without its token", s == 401, s)
+    s, _, j = call("GET", "/api/admin/journal", headers=page)
+    actions = [e["action"] for e in j.get("entries", [])]
+    check("the journal has each step", all(a in actions for a in ["login", "cert_requested", "cert_claimed", "cert_issued", "cert_enrolled", "enroll_repeated", "enroll_denied"]), actions)
+
+    s, h, _ = call("GET", "/logout", headers=page)
+    check("signing out is not a link", s == 405 and h.get("allow") == "POST", s)
+    s, _, _ = call("POST", "/logout", headers={"cookie": cookie, "origin": "https://evil.example"})
+    check("nor a form on another site", s == 403, s)
+    s, h, _ = call("POST", "/logout", headers=page)
+    check("a POST from the page signs out", s == 303 and "Max-Age=0" in h.get("set-cookie", ""), h)
+    s, _, _ = call("GET", "/api/me", headers=page)
+    check("and the session is gone", s == 401, s)
+
+
 def audit(admin):
     s, _, j = call("GET", "/api/admin/audit?limit=500", headers={"authorization": f"Bearer {admin}"})
     denies = [e for e in j.get("entries", []) if not e["allowed"]]
@@ -380,6 +453,7 @@ async def main():
     await through_traefik(admin)
     sensors(admin)
     audit(admin)
+    console(cookie)
     print(f"\n{'FAILED: ' + ', '.join(failures) if failures else 'all checks passed'}")
     sys.exit(1 if failures else 0)
 

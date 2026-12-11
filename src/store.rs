@@ -183,7 +183,6 @@ pub struct Journal {
     path: Option<PathBuf>,
     max_bytes: u64,
     recent: Mutex<VecDeque<Value>>,
-    listeners: Mutex<Vec<Box<dyn Fn(&Value) + Send + Sync>>>,
 }
 
 const RECENT: usize = 500;
@@ -194,18 +193,7 @@ impl Journal {
             path: Some(dir.join("audit.log")),
             max_bytes,
             recent: Mutex::new(VecDeque::new()),
-            listeners: Mutex::new(Vec::new()),
         }
-    }
-
-    #[cfg(test)]
-    pub fn memory() -> Journal {
-        Journal { path: None, max_bytes: 0, recent: Mutex::new(VecDeque::new()), listeners: Mutex::new(Vec::new()) }
-    }
-
-    /// Calls `f` with every line recorded from now on.
-    pub fn on_record(&self, f: impl Fn(&Value) + Send + Sync + 'static) {
-        self.listeners.lock().unwrap_or_else(|p| p.into_inner()).push(Box::new(f));
     }
 
     /// Appends `{at, who, action, ...detail}`. A journal that cannot be
@@ -232,10 +220,7 @@ impl Journal {
             if r.len() == RECENT {
                 r.pop_front();
             }
-            r.push_back(line.clone());
-        }
-        for f in self.listeners.lock().unwrap_or_else(|p| p.into_inner()).iter() {
-            f(&line);
+            r.push_back(line);
         }
     }
 
@@ -385,16 +370,5 @@ mod tests {
         assert!(line["at"].as_str().unwrap().ends_with('Z'));
         assert_eq!(j.recent(3).len(), 3);
         assert_eq!(j.recent(1)[0]["rid"], "r9");
-    }
-
-    #[test]
-    fn journal_listeners_see_each_line() {
-        let j = Journal::memory();
-        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
-        let s = seen.clone();
-        j.on_record(move |l| s.lock().unwrap().push(l["action"].as_str().unwrap().to_string()));
-        j.record("a", "login", json!({}));
-        j.record("a", "cert_requested", json!({"rid": "x"}));
-        assert_eq!(*seen.lock().unwrap(), ["login", "cert_requested"]);
     }
 }

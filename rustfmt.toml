@@ -1,0 +1,3 @@
+# Wide lines, as the tree was written; `Max` keeps short expressions on one line.
+max_width = 140
+use_small_heuristics = "Max"

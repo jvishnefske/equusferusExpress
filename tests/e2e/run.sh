@@ -5,7 +5,11 @@
 # its module, python3 with `websockets` and `cryptography`, and zenohd
 # (ZENOHD=/path/to/zenohd, else on PATH). With traefik (TRAEFIK=..., else on
 # PATH) it also runs the devices through Traefik terminating TLS and
-# forwarding their certificates (passTLSClientCert).
+# forwarding their certificates (passTLSClientCert). With the mesh CA tools
+# (MW_PKI=/path/to/mw-pki and MWCTL=/path/to/mwctl, from the middleware
+# repository) enrolment signs with a CA key on a second SoftHSM token and the
+# run verifies the certificate against that CA; without them a stand-in
+# script answers as the CA tool.
 #
 #   tests/e2e/run.sh
 set -euo pipefail
@@ -66,6 +70,36 @@ export SOFTHSM2_CONF="$work/softhsm2.conf"
 softhsm2-util --init-token --free --label equus-e2e --so-pin 5678 --pin 1234 >/dev/null
 printf '1234\n' > pin
 
+echo "== console: tokens, requests, the CA tool"
+head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > signer.token
+head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > metrics.token
+# Requests only: a key made here and a CSR for it (no certificate is minted by hand).
+for n in console-1 tool-e2e; do
+  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$n.key" -out "$n.csr" -subj "/CN=$n" 2>/dev/null
+done
+mv console-1.csr console.csr
+pki_env=()
+if [[ -x "${MW_PKI:-}" && -x "${MWCTL:-}" ]]; then
+  echo "   the real CA tool, its key on a SoftHSM token"
+  softhsm2-util --init-token --free --label mesh-ca --so-pin 5678 --pin 4321 >/dev/null
+  PKCS11_MODULE="$module" PKCS11_TOKEN=mesh-ca PKCS11_PIN=4321 "$MWCTL" key new --pkcs11 mesh-ca >/dev/null
+  mkdir mesh-ca
+  PKCS11_MODULE="$module" PKCS11_TOKEN=mesh-ca MW_PKI_PIN=4321 "$MW_PKI" ca --key mesh-ca mesh-ca "e2e mesh CA" >/dev/null
+  pki_bin="$MW_PKI"; pki_ca="$work/mesh-ca/ca.crt"
+  pki_env=(PKCS11_MODULE="$module" PKCS11_TOKEN=mesh-ca MW_PKI_PIN=4321)
+  export E2E_REAL_PKI=1
+else
+  echo "   a stand-in CA tool (set MW_PKI and MWCTL for the real one)"
+  cat > fake-mw-pki <<SH
+#!/bin/sh
+# client --key K CA CSR CN OUT | server --key K CA CSR OUT SAN...
+if [ "\$1" = client ]; then out="\$7"; else out="\$6"; fi
+while IFS= read -r line; do printf '%s\n' "\$line"; done < "$work/sensor-7.crt" > "\$out"
+SH
+  chmod +x fake-mw-pki
+  pki_bin="$work/fake-mw-pki"; pki_ca="$work/ca.crt"
+fi
+
 echo "== upstreams"
 "$zenohd" --listen "tcp/127.0.0.1:$zport" --no-multicast-scouting >zenohd.log 2>&1 & pids+=($!)
 python3 -I "$here/rosbridge_stub.py" --port "$ros" --log "$work/rosbridge.log" & pids+=($!)
@@ -107,6 +141,9 @@ env -i PATH="$PATH" HOME="$HOME" SOFTHSM2_CONF="$SOFTHSM2_CONF" RUST_LOG="${RUST
   EQUUS_TLS_CERT="$work/server.crt" EQUUS_TLS_KEY="$work/server.key" EQUUS_CLIENT_CA="$work/ca.crt" \
   EQUUS_PROXY_CA="$work/proxy-ca.crt" EQUUS_PROXY_NAMES=traefik \
   EQUUS_OIDC_ISSUER="http://127.0.0.1:$idp" EQUUS_OIDC_CLIENT_ID=equus-admin EQUUS_OIDC_AUDIENCE=equus \
+  EQUUS_OIDC_CLIENT_SECRET=e2e-client-secret \
+  EQUUS_DATA_DIR="$work/data" EQUUS_SIGNER_TOKEN_FILE="$work/signer.token" EQUUS_METRICS_TOKEN_FILE="$work/metrics.token" \
+  EQUUS_MW_PKI_BIN="$pki_bin" EQUUS_MW_PKI_KEY=mesh-ca EQUUS_MW_PKI_CA="$pki_ca" "${pki_env[@]}" \
   EQUUS_POLICY="$here/policy.toml" EQUUS_DB="$work/equus.db" \
   EQUUS_ZENOH_CONNECT="tcp/127.0.0.1:$zport" EQUUS_ROSBRIDGE_URL="ws://127.0.0.1:$ros" \
   EQUUS_PKCS11_MODULE="$module" EQUUS_PKCS11_TOKEN=equus-e2e EQUUS_PKCS11_PIN_FILE="$work/pin" \
@@ -177,6 +214,14 @@ if [[ $rc -ne 0 ]]; then
   echo "--- server.log"; tail -40 server.log
   [[ -s traefik.log ]] && { echo "--- traefik.log"; tail -20 traefik.log; }
   [[ -s otelcol.log ]] && { echo "--- otelcol.log"; tail -20 otelcol.log; }
+fi
+if [[ -n "${E2E_REAL_PKI:-}" && -s tool-e2e.crt ]]; then
+  # The enrolled certificate is the CA tool's: it verifies against the mesh CA, for the tool's own key.
+  openssl verify -CAfile mesh-ca/ca.crt tool-e2e.crt 2>&1 | sed 's/^/  openssl: /'
+  openssl verify -CAfile mesh-ca/ca.crt tool-e2e.crt >/dev/null 2>&1 || rc=1
+  a="$(openssl x509 -in tool-e2e.crt -noout -pubkey | openssl sha256)"; b="$(openssl pkey -in tool-e2e.key -pubout | openssl sha256)"
+  [[ "$a" == "$b" ]] && echo "  the certificate is for the tool's own key" || { echo "  FAIL the certificate is for another key"; rc=1; }
+  openssl x509 -in tool-e2e.crt -noout -subject -ext extendedKeyUsage 2>/dev/null | sed 's/^/  openssl: /'
 fi
 if [[ -s e2e.csr ]]; then
   openssl req -in e2e.csr -noout -verify 2>&1 | sed 's/^/  openssl: /'
