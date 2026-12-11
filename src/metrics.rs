@@ -161,6 +161,7 @@ pub async fn metrics(State(app): State<AppState>, p: Principal) -> Result<Respon
         x.sample("admin_cert_requests", "Certificate requests by status", n as f64, &format!("{{status=\"{status}\"}}"));
     }
     crate::live::own_metrics(&app, &mut x).await;
+    crate::fleet::metrics(&app, &mut x);
     Ok(([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], x.finish()).into_response())
 }
 

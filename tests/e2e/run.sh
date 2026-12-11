@@ -136,7 +136,7 @@ fi
 sleep 1
 
 echo "== equus-express on :$port"
-(cd "$root" && cargo build --quiet)
+(cd "$root" && cargo build --quiet && cargo build --quiet --example sim_node)
 bin="${CARGO_TARGET_DIR:-$root/target}/debug/equus-express"
 env -i PATH="$PATH" HOME="$HOME" SOFTHSM2_CONF="$SOFTHSM2_CONF" RUST_LOG="${RUST_LOG:-info,zenoh=warn}" \
   EQUUS_LISTEN="127.0.0.1:$port" EQUUS_PUBLIC_URL="https://localhost:$port" \
@@ -147,6 +147,7 @@ env -i PATH="$PATH" HOME="$HOME" SOFTHSM2_CONF="$SOFTHSM2_CONF" RUST_LOG="${RUST
   EQUUS_DATA_DIR="$work/data" EQUUS_SIGNER_TOKEN_FILE="$work/signer.token" EQUUS_METRICS_TOKEN_FILE="$work/metrics.token" \
   EQUUS_MW_PKI_BIN="$pki_bin" EQUUS_MW_PKI_KEY=mesh-ca EQUUS_MW_PKI_CA="$pki_ca" "${pki_env[@]}" \
   EQUUS_POLICY="$here/policy.toml" EQUUS_DB="$work/equus.db" \
+  EQUUS_TARGETS_DIR="$root/deploy/targets" EQUUS_FLEET_SCAN_SECS=2 \
   EQUUS_ZENOH_CONNECT="tcp/127.0.0.1:$zport" EQUUS_ROSBRIDGE_URL="ws://127.0.0.1:$ros" \
   EQUUS_PKCS11_MODULE="$module" EQUUS_PKCS11_TOKEN=equus-e2e EQUUS_PKCS11_PIN_FILE="$work/pin" \
   "${otlp_env[@]}" \
@@ -157,6 +158,15 @@ for _ in $(seq 50); do
   sleep 0.2
 done
 grep -q "equus-express up" server.log || { cat server.log; exit 1; }
+
+echo "== two simulated nodes of different hardware"
+sim="${CARGO_TARGET_DIR:-$root/target}/debug/examples/sim_node"
+"$sim" "tcp/127.0.0.1:$zport" 00000000000000a1 linux-x86_64 10 258048 groups=timers,serve,channels channels=16 >sim-a.log 2>&1 & pids+=($!)
+"$sim" "tcp/127.0.0.1:$zport" 00000000000000b2 rp2040 7 32768 board=rp2040-pico groups=gpio,timers imu >sim-b.log 2>&1 & pids+=($!)
+for _ in $(seq 50); do
+  grep -q " up" sim-a.log 2>/dev/null && grep -q " up" sim-b.log 2>/dev/null && break
+  sleep 0.2
+done
 
 if [[ -x "$traefik" ]]; then
   echo "== traefik on :$tport (terminates TLS, forwards device certificates)"

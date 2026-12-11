@@ -1,0 +1,8 @@
+# mw-posix-node on a Linux host: wasmi, one mebibyte of linear memory by
+# default, a 252 KiB image.
+name = "posix-node"
+interpreter = "wasmi"
+max_memory_bytes = 1048576
+max_image_bytes = 258048
+# What such a node reports as its chip: linux-x86_64, linux-aarch64, ...
+chips = ["linux-*"]

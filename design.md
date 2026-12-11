@@ -53,7 +53,7 @@ issuer's bearer token, a browser session.
 The console replaces a separate admin server. Its endpoints keep that
 server's requests and answers, so its clients (`mwctl enroll`,
 `just provision`, the certificate signer, Prometheus) work unchanged.
-Section 9 maps each of that server's documented behaviours to its place
+Section 10 maps each of that server's documented behaviours to its place
 here.
 
 ### 3.1 Certificate requests and the signer
@@ -104,7 +104,33 @@ here.
 | JM-05 | An unreachable broker is a 503 on the view and `pubsub_up 0` in the metrics; everything else still works. | `an_unreachable_broker_is_reported_and_the_rest_still_works` |
 | JM-06 | Each metric has one HELP and TYPE; label values are escaped. | `the_exposition_types_each_metric_once_and_escapes_labels` |
 
-## 4. Device API and sensors
+## 4. The fleet
+
+Middleware nodes are found over the server's own Zenoh session, by the two
+reads a tool makes: one wildcard query on `@mw/node/*/sys/info`, then
+`sys/manifest` of each node that answered. Nothing else is sent to a node.
+What a node reports decides its *specialization*: the hardware target
+(in the model tool's per-target form, from `EQUUS_TARGETS_DIR`) whose
+`chips` patterns match the node's board or chip.
+
+| id | requirement | test |
+|---|---|---|
+| FL-01 | A node is what its `sys/info` and `sys/manifest` say: chip, firmware, ABI, payload store, payload state, capabilities, import groups, buses, sources, links, limits and board. Text from a node is cut to printable characters. | `a_node_is_what_its_sys_info_and_manifest_say` |
+| FL-02 | Node ids are 16 lowercase hex digits; a reply is attributed by its key; labels are short lowercase names. | `node_ids_keys_and_labels_are_checked` |
+| FL-03 | A target is read from the model tool's per-target TOML; keys this server does not use are ignored; `chips` defaults to the name. | `a_target_is_read_from_the_model_tools_form` |
+| FL-04 | Targets are loaded from a directory at start; a file that does not parse, or a second target of one name, stops the server and is named. | `targets_are_loaded_from_a_directory_and_a_bad_file_is_named` |
+| FL-05 | A node's specialization is the target matching its board, else its chip; where the node's payload store differs from the target's, that is noted; a node no target describes has none. | `a_node_is_classified_by_its_board_then_its_chip` |
+| FL-06 | Of several matching patterns the most literal wins. | `the_more_literal_pattern_wins` |
+| FL-07 | The registry keeps every node heard, with first and last seen and its labels, across scans and restarts; a node that stops answering is offline, not forgotten; a registry file that does not parse is never replaced. | `the_registry_tracks_nodes_across_scans_and_restarts` |
+| FL-08 | A scan over a real Zenoh session hears every node that answers, reads each manifest, skips answers that do not decode, and journals nodes that appear and are lost. | `a_scan_hears_every_node_and_reads_each_manifest` |
+| FL-09 | `GET /api/nodes`, `/api/nodes/<id>` and `/api/targets` show each node with its specialization, to the `fleet` role. | `the_listing_shows_each_node_with_its_specialization` |
+| FL-10 | Every fleet route goes through the policy; anonymous, an unnamed person, a device and a machine token are refused; reading is not enough to change anything. | `every_fleet_route_goes_through_the_policy_and_default_deny_holds` |
+| FL-11 | Labels are set by the owner from this server's own page only, and are checked. | `the_owner_labels_a_node_from_the_page_only` |
+| FL-12 | A scan without the Zenoh session answers 503. | `a_scan_needs_the_zenoh_session` |
+| FL-13 | `/metrics` counts nodes online and offline, and scans. | `the_metrics_count_nodes_online_and_offline` |
+| FL-14 | Against a live server and zenohd, two nodes of different hardware are listed and classified differently. | e2e: `the Pico is the rp2040 target, by its board` |
+
+## 5. Device API and sensors
 
 | id | requirement | test |
 |---|---|---|
@@ -113,7 +139,7 @@ here.
 | DV-03 | Readings go out as OTLP metrics named by the certificate's device, and the latest of each is kept. | `a_device_pushes_self_describing_readings_out_over_otlp` |
 | DV-04 | SenML is for devices with the `device` role. | `senml_is_for_devices_and_must_be_readable` |
 
-## 5. Keys
+## 6. Keys
 
 | id | requirement | test |
 |---|---|---|
@@ -122,7 +148,7 @@ here.
 | KY-03 | Only ECDSA P-256 with SHA-256 is offered. | `only_ecdsa_sha256_is_offered` |
 | KY-04 | Against a real PKCS#11 module (SoftHSM in CI): a token is initialised once, makes, signs and lists keys. | `pkcs11_token_makes_signs_and_lists_keys` |
 
-## 6. Terminated WebSockets
+## 7. Terminated WebSockets
 
 | id | requirement | test |
 |---|---|---|
@@ -130,7 +156,7 @@ here.
 | WS-02 | Each rosbridge operation is checked before it reaches rosbridge; nothing refused gets there. | e2e: `nothing refused reached rosbridge` |
 | WS-03 | ROS names map to key expressions; anything that is not a plain name is refused. | `ros_names_map_to_key_expressions` |
 
-## 7. Trust boundaries
+## 8. Trust boundaries
 
 * **CA keys.** The server never holds one. Console requests are signed by
   a signer elsewhere (CR-03). Enrolment runs the CA tool, whose key is a
@@ -144,17 +170,18 @@ here.
   provider's error description (ID-05), a forwarded-for header from
   anyone but the proxy (EN-14).
 
-## 8. Storage
+## 9. Storage
 
 | what | where | notes |
 |---|---|---|
 | device registry, telemetry, latest sensor values | `EQUUS_DB` (SQLite, WAL) | |
 | certificate requests | `EQUUS_DATA_DIR/requests.json` | rewritten whole through a rename; never replaced when corrupt (CR-08) |
 | journal | `EQUUS_DATA_DIR/audit.log`, `.1` | rotated by size (JM-01) |
+| node registry | `EQUUS_DATA_DIR/nodes.json` | every node heard, with labels; never replaced when corrupt (FL-07) |
 | sessions, pending logins, the decision audit | memory | a restart signs everyone out |
 | keys | the PKCS#11 token | |
 
-## 9. The admin console's requirements, and where each lives
+## 10. The admin console's requirements, and where each lives
 
 The left column is the admin console's own documentation
 (`admin/README.md` of the site repository), in its order. "Same" means the

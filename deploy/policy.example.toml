@@ -4,7 +4,7 @@
 # except what the deny below takes away.
 [[grant]]
 who = ["group:equus-admins"]
-roles = ["admin", "keys-admin"]
+roles = ["admin", "keys-admin", "enroll", "fleet"]
 key_sign = ["slot-*"]
 zenoh_put = ["**"]
 zenoh_sub = ["**"]
@@ -34,3 +34,13 @@ who = ["*"]
 zenoh_put = ["@/**", "secret/**"]
 zenoh_sub = ["@/**", "secret/**"]
 zenoh_get = ["@/**", "secret/**"]   # a read path the deny leaves out stays open
+# This server's own bearer tokens (EQUUS_SIGNER_TOKEN, EQUUS_METRICS_TOKEN):
+# the certificate signer and the metrics scraper, one role each. `*` does
+# not cover them.
+[[grant]]
+who = ["service:signer"]
+roles = ["signer"]
+
+[[grant]]
+who = ["service:metrics"]
+roles = ["metrics"]

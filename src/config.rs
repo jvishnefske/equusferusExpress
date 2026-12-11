@@ -93,6 +93,10 @@ pub struct ConsoleConfig {
     /// EQUUS_GRAFANA_URL and EQUUS_GRAFANA_DASHBOARD: panels the page embeds.
     pub grafana_url: Option<url::Url>,
     pub grafana_dashboard: Option<String>,
+    /// Hardware target descriptions, one TOML file each (fleet.rs).
+    pub targets_dir: Option<PathBuf>,
+    /// How often the fleet is scanned; None: never.
+    pub fleet_scan: Option<std::time::Duration>,
 }
 
 /// An address block: one address, or `address/bits`.
@@ -198,6 +202,11 @@ impl ConsoleConfig {
             nats_monitor: http_url("EQUUS_NATS_MONITOR_URL")?,
             grafana_url: http_url("EQUUS_GRAFANA_URL")?,
             grafana_dashboard: var("EQUUS_GRAFANA_DASHBOARD"),
+            targets_dir: var("EQUUS_TARGETS_DIR").map(Into::into),
+            fleet_scan: match number::<u64>("EQUUS_FLEET_SCAN_SECS", 15)? {
+                0 => None,
+                n => Some(std::time::Duration::from_secs(n.max(2))),
+            },
         })
     }
 }

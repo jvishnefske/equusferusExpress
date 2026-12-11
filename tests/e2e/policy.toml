@@ -4,7 +4,7 @@
 # except what the deny below takes away.
 [[grant]]
 who = ["group:equus-admins"]
-roles = ["admin", "keys-admin", "enroll"]
+roles = ["admin", "keys-admin", "enroll", "fleet"]
 key_sign = ["slot-*"]
 zenoh_put = ["**"]
 zenoh_sub = ["**"]

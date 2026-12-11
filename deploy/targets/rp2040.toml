@@ -1,0 +1,9 @@
+# Raspberry Pi Pico (RP2040) with the payload runtime: the small
+# interpreter, one 64 KiB page of linear memory, images up to 32 KiB.
+name = "rp2040"
+interpreter = "micro"
+sram_bytes = 270336
+payload_heap_bytes = 163840
+max_memory_bytes = 65536
+max_image_bytes = 32768
+chips = ["rp2040*"]

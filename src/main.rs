@@ -19,6 +19,9 @@ mod config;
 mod console_tests;
 mod devices;
 mod enroll;
+mod fleet;
+#[cfg(test)]
+mod fleet_tests;
 mod identity;
 mod keys;
 mod live;
@@ -89,6 +92,11 @@ pub(crate) fn router(app: AppState) -> Router {
         .route("/api/signer/pending", get(certs::signer_pending))
         .route("/api/signer/claim", post(certs::signer_claim))
         .route("/api/signer/result", post(certs::signer_result))
+        .route("/api/nodes", get(fleet::nodes))
+        .route("/api/nodes/scan", post(fleet::rescan))
+        .route("/api/nodes/{id}", get(fleet::node))
+        .route("/api/nodes/{id}/labels", axum::routing::put(fleet::set_labels))
+        .route("/api/targets", get(fleet::targets))
         .route("/api/enroll", post(enroll::enroll).layer(DefaultBodyLimit::max(enroll::MAX_BODY)))
         // sign-in
         .route("/login", get(admin::login))
@@ -178,6 +186,11 @@ async fn start() -> Result<(), String> {
     };
     let console = &cfg.console;
     tokio::fs::create_dir_all(&console.data_dir).await.map_err(|e| format!("{}: {e}", console.data_dir.display()))?;
+    let targets = match &console.targets_dir {
+        Some(dir) => fleet::load_targets(dir)?,
+        None => Vec::new(),
+    };
+    let fleet = fleet::Fleet::open(&console.data_dir, targets).map_err(|e| e.to_string())?;
     let requests = store::Requests::new(&console.data_dir);
     let journal = store::Journal::file(&console.data_dir, console.audit_max_bytes);
     for (name, set) in [("EQUUS_SIGNER_TOKEN", console.signer_token.is_some()), ("EQUUS_METRICS_TOKEN", console.metrics_token.is_some())] {
@@ -217,8 +230,12 @@ async fn start() -> Result<(), String> {
         journal,
         enroll: enroll::Enroll::default(),
         http,
+        fleet,
     });
     connect_zenoh(app.clone());
+    if let Some(every) = app.cfg.console.fleet_scan {
+        fleet::start(app.clone(), every);
+    }
     tls::serve(listener, tls, router(app.clone()), app).await;
     Ok(())
 }

@@ -172,6 +172,53 @@ impl Requests {
     }
 }
 
+/// One JSON document in a file, with the request list's rules: a missing
+/// file is the default value, a file that does not parse is never
+/// replaced, and a write goes through a temporary file and a rename.
+pub struct JsonFile<T> {
+    path: PathBuf,
+    lock: Mutex<()>,
+    kind: std::marker::PhantomData<fn() -> T>,
+}
+
+impl<T: Default + serde::Serialize + serde::de::DeserializeOwned> JsonFile<T> {
+    pub fn new(path: PathBuf) -> JsonFile<T> {
+        JsonFile { path, lock: Mutex::new(()), kind: std::marker::PhantomData }
+    }
+
+    fn read(&self) -> Result<T, StoreError> {
+        let text = match std::fs::read_to_string(&self.path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+            Err(e) => return Err(StoreError::Io(self.path.clone(), e)),
+        };
+        serde_json::from_str(&text).map_err(|_| StoreError::Corrupt(self.path.clone()))
+    }
+
+    pub fn load(&self) -> Result<T, StoreError> {
+        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.read()
+    }
+
+    /// Reads the document, lets `f` change it, and saves it when `f` says
+    /// so (`Ok((value, true))`). One writer at a time.
+    pub fn update<V, E: From<StoreError>>(&self, f: impl FnOnce(&mut T) -> Result<(V, bool), E>) -> Result<V, E> {
+        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut doc = self.read()?;
+        let (value, changed) = f(&mut doc)?;
+        if changed {
+            let io = |e| StoreError::Io(self.path.clone(), e);
+            if let Some(dir) = self.path.parent() {
+                std::fs::create_dir_all(dir).map_err(io)?;
+            }
+            let tmp = self.path.with_extension("json.tmp");
+            std::fs::write(&tmp, serde_json::to_string_pretty(&doc).expect("the document serialises")).map_err(io)?;
+            std::fs::rename(&tmp, &self.path).map_err(io)?;
+        }
+        Ok(value)
+    }
+}
+
 /// The event journal: who did what, when. Kept in a file (when it has a
 /// path) and, for the page, as the newest lines in memory.
 pub struct Journal {
