@@ -282,18 +282,16 @@ async fn sign_with_pki(app: &AppState, csr: &str, cn: &str, sans: Option<&[Strin
     };
     let _one = app.enroll.signing.lock().await;
     let dir = std::env::temp_dir().join(format!("enroll-{}", uuid()));
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
+    tokio::fs::DirBuilder::new().mode(0o700).create(&dir).await.map_err(|e| format!("{}: {e}", dir.display()))?;
     let result = async {
         let csr_path = dir.join("board.csr");
         let out_path = dir.join("board.crt");
         {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&csr_path).map_err(|e| e.to_string())?;
-            f.write_all(csr.as_bytes()).map_err(|e| e.to_string())?;
+            use tokio::io::AsyncWriteExt;
+            let mut f =
+                tokio::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&csr_path).await.map_err(|e| e.to_string())?;
+            f.write_all(csr.as_bytes()).await.map_err(|e| e.to_string())?;
+            f.flush().await.map_err(|e| e.to_string())?;
         }
         let mut cmd = tokio::process::Command::new(bin);
         cmd.args(pki_args(key, ca, &csr_path, &out_path, cn, sans))
@@ -317,14 +315,14 @@ async fn sign_with_pki(app: &AppState, csr: &str, cn: &str, sans: Option<&[Strin
             let err = String::from_utf8_lossy(&out.stderr);
             return Err(err.trim().chars().take(300).collect());
         }
-        let pem = std::fs::read_to_string(&out_path).map_err(|e| format!("the CA tool wrote no certificate: {e}"))?;
+        let pem = tokio::fs::read_to_string(&out_path).await.map_err(|e| format!("the CA tool wrote no certificate: {e}"))?;
         if !certificate_ok(&pem) {
             return Err("the CA tool wrote something that is not a certificate".into());
         }
         Ok(pem)
     }
     .await;
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = tokio::fs::remove_dir_all(&dir).await;
     result
 }
 
@@ -391,7 +389,7 @@ pub async fn enroll(
     let csr_hash: String = Sha256::digest(csr.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
     // Everything that can fail without side effects happens before the CA signs.
     let ca_path = c.pki_ca.as_ref().expect("configured");
-    let ca = std::fs::read_to_string(ca_path).map_err(|e| {
+    let ca = tokio::fs::read_to_string(ca_path).await.map_err(|e| {
         tracing::error!("{}: {e}", ca_path.display());
         Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
     })?;

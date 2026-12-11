@@ -177,7 +177,7 @@ async fn start() -> Result<(), String> {
         None => None,
     };
     let console = &cfg.console;
-    std::fs::create_dir_all(&console.data_dir).map_err(|e| format!("{}: {e}", console.data_dir.display()))?;
+    tokio::fs::create_dir_all(&console.data_dir).await.map_err(|e| format!("{}: {e}", console.data_dir.display()))?;
     let requests = store::Requests::new(&console.data_dir);
     let journal = store::Journal::file(&console.data_dir, console.audit_max_bytes);
     for (name, set) in [("EQUUS_SIGNER_TOKEN", console.signer_token.is_some()), ("EQUUS_METRICS_TOKEN", console.metrics_token.is_some())] {

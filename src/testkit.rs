@@ -322,7 +322,7 @@ impl FakePki {
             d = dir.path().display()
         );
         std::fs::write(&bin, script).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
         FakePki { bin, ca: ca_path, certificate, dir }
     }
 
