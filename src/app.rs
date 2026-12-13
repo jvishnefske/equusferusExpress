@@ -290,46 +290,14 @@ impl FromRequestParts<AppState> for Caller {
 async fn principal(parts: &mut Parts, app: &AppState) -> Result<Principal, ApiError> {
     // 1. A verified client certificate on this connection, or one the
     //    trusted proxy forwards (and only the trusted proxy).
-    //    A browser sends an installed client certificate on its own, as it
-    //    does a cookie, so a foreign page gets the same refusal.
-    if let Some(conn) = parts.extensions.get::<ConnInfo>() {
-        let has_device = conn.device.is_some() || (conn.proxy.is_some() && parts.headers.contains_key(crate::tls::FORWARDED_CERT));
-        if has_device && changes_state(parts) && foreign_origin(parts, app) {
-            return Err(ApiError::Forbidden("cross-origin request with a client certificate".into()));
-        }
-        if let Some(d) = &conn.device {
-            return Ok(Principal::Device(d.clone()));
-        }
-        if let Some(proxy) = &conn.proxy {
-            let mut values = parts.headers.get_all(crate::tls::FORWARDED_CERT).iter();
-            if let Some(v) = values.next() {
-                if values.next().is_some() {
-                    return Err(ApiError::BadRequest("more than one forwarded client certificate".into()));
-                }
-                let v = v.to_str().map_err(|_| ApiError::Unauthenticated)?;
-                return match crate::tls::forwarded_device(&app.trust, v) {
-                    Ok(d) => Ok(Principal::Device(d)),
-                    Err(e) => {
-                        tracing::info!(%proxy, "forwarded certificate refused: {e}");
-                        Err(ApiError::Unauthenticated)
-                    }
-                };
-            }
-        }
+    if let Some(p) = connection_principal(parts, app)? {
+        return Ok(p);
     }
     // 2. A bearer token: one of this server's own (a service), or the
     //    issuer's (a person or tool).
-    let bearer = match parts.headers.get(header::AUTHORIZATION) {
-        Some(auth) => {
-            let auth = auth.to_str().map_err(|_| ApiError::Unauthenticated)?;
-            Some(auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer ")).ok_or(ApiError::Unauthenticated)?.trim().to_string())
-        }
-        None => None,
-    };
-    if let Some(token) = &bearer {
-        if let Some(name) = app.service_of(token) {
-            return Ok(Principal::Service(crate::identity::Service { name }));
-        }
+    let bearer = bearer_token(parts)?;
+    if let Some(name) = bearer.as_deref().and_then(|token| app.service_of(token)) {
+        return Ok(Principal::Service(crate::identity::Service { name }));
     }
     let Some(oidc) = &app.oidc else {
         return if bearer.is_some() { Err(ApiError::Unauthenticated) } else { Ok(Principal::Anonymous) };
@@ -345,15 +313,67 @@ async fn principal(parts: &mut Parts, app: &AppState) -> Result<Principal, ApiEr
     }
     // 3. A browser session, which must come from our own pages for
     //    anything that changes state and for WebSocket upgrades.
-    if let Some(id) = session_cookie(parts) {
-        if let Some(u) = oidc.session(&id) {
-            let has_origin = parts.headers.contains_key(header::ORIGIN);
-            // Changing state needs our Origin; any foreign one is refused.
-            if (changes_state(parts) && !has_origin) || foreign_origin(parts, app) {
-                return Err(ApiError::Forbidden("cross-origin request with a session cookie".into()));
-            }
-            return Ok(Principal::User(u));
+    session_principal(parts, app, oidc)
+}
+
+/// The device behind this connection's client certificate, or the one the
+/// trusted proxy forwards. A browser sends an installed client certificate
+/// on its own, as it does a cookie, so a foreign page gets the same refusal.
+fn connection_principal(parts: &Parts, app: &AppState) -> Result<Option<Principal>, ApiError> {
+    let Some(conn) = parts.extensions.get::<ConnInfo>() else {
+        return Ok(None);
+    };
+    let has_device = conn.device.is_some() || (conn.proxy.is_some() && parts.headers.contains_key(crate::tls::FORWARDED_CERT));
+    if has_device && changes_state(parts) && foreign_origin(parts, app) {
+        return Err(ApiError::Forbidden("cross-origin request with a client certificate".into()));
+    }
+    if let Some(d) = &conn.device {
+        return Ok(Some(Principal::Device(d.clone())));
+    }
+    match &conn.proxy {
+        Some(proxy) => forwarded_principal(parts, app, proxy),
+        None => Ok(None),
+    }
+}
+
+/// The device whose certificate the trusted proxy forwards, if it forwards one.
+fn forwarded_principal(parts: &Parts, app: &AppState, proxy: &str) -> Result<Option<Principal>, ApiError> {
+    let mut values = parts.headers.get_all(crate::tls::FORWARDED_CERT).iter();
+    let Some(v) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(ApiError::BadRequest("more than one forwarded client certificate".into()));
+    }
+    let v = v.to_str().map_err(|_| ApiError::Unauthenticated)?;
+    match crate::tls::forwarded_device(&app.trust, v) {
+        Ok(d) => Ok(Some(Principal::Device(d))),
+        Err(e) => {
+            tracing::info!(%proxy, "forwarded certificate refused: {e}");
+            Err(ApiError::Unauthenticated)
         }
     }
-    Ok(Principal::Anonymous)
+}
+
+/// The token of an `Authorization: Bearer` header, if there is one.
+fn bearer_token(parts: &Parts) -> Result<Option<String>, ApiError> {
+    let Some(auth) = parts.headers.get(header::AUTHORIZATION) else {
+        return Ok(None);
+    };
+    let auth = auth.to_str().map_err(|_| ApiError::Unauthenticated)?;
+    let token = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer ")).ok_or(ApiError::Unauthenticated)?;
+    Ok(Some(token.trim().to_string()))
+}
+
+/// The user of a browser session; anything that changes state needs our
+/// own Origin, and any foreign Origin is refused.
+fn session_principal(parts: &Parts, app: &AppState, oidc: &Oidc) -> Result<Principal, ApiError> {
+    let Some(u) = session_cookie(parts).and_then(|id| oidc.session(&id)) else {
+        return Ok(Principal::Anonymous);
+    };
+    let has_origin = parts.headers.contains_key(header::ORIGIN);
+    if (changes_state(parts) && !has_origin) || foreign_origin(parts, app) {
+        return Err(ApiError::Forbidden("cross-origin request with a session cookie".into()));
+    }
+    Ok(Principal::User(u))
 }
