@@ -18,7 +18,7 @@
 //! every other unoffered method (`importKey`, `wrapKey`, `deriveBits`...)
 //! answer NotSupportedError.
 
-use crate::app::{ApiError, AppState};
+use crate::app::{ApiError, AppState, Caller};
 use crate::identity::Principal;
 use crate::keys::{Chip, KeyError, KeyStore};
 use crate::policy::Action;
@@ -55,17 +55,7 @@ fn key_err(e: KeyError) -> ApiError {
 
 /// base64url, padded or not; standard base64 also taken.
 pub fn b64(s: &str) -> Result<Vec<u8>, ApiError> {
-    let s: String = s
-        .trim()
-        .trim_end_matches('=')
-        .chars()
-        .map(|c| match c {
-            '+' => '-',
-            '/' => '_',
-            c => c,
-        })
-        .collect();
-    URL_SAFE_NO_PAD.decode(s).map_err(|_| data_error("not base64url"))
+    equus_express::b64::decode(s).map_err(|_| data_error("not base64url"))
 }
 
 /// A WebCrypto AlgorithmIdentifier: a name, or an object with one.
@@ -139,7 +129,7 @@ fn any_key_role(app: &AppState, p: &Principal) -> Result<(), ApiError> {
     app.role(p, "keys")
 }
 
-pub async fn list(State(app): State<AppState>, p: Principal) -> Result<Json<Value>, ApiError> {
+pub async fn list(State(app): State<AppState>, Caller(p): Caller) -> Result<Json<Value>, ApiError> {
     any_key_role(&app, &p)?;
     let keys = app
         .keys
@@ -164,7 +154,7 @@ pub struct GenerateKey {
     key_usages: Vec<String>,
 }
 
-pub async fn generate_key(State(app): State<AppState>, p: Principal, Json(r): Json<GenerateKey>) -> Result<Json<Value>, ApiError> {
+pub async fn generate_key(State(app): State<AppState>, Caller(p): Caller, Json(r): Json<GenerateKey>) -> Result<Json<Value>, ApiError> {
     app.role(&p, "keys-admin")?;
     let name = alg_name(&r.algorithm).unwrap_or("");
     let curve = r.algorithm.get("namedCurve").and_then(Value::as_str);
@@ -196,7 +186,7 @@ pub struct Sign {
     data: String,
 }
 
-pub async fn sign(State(app): State<AppState>, p: Principal, Json(r): Json<Sign>) -> Result<Json<Value>, ApiError> {
+pub async fn sign(State(app): State<AppState>, Caller(p): Caller, Json(r): Json<Sign>) -> Result<Json<Value>, ApiError> {
     check_ecdsa_sha256(&r.algorithm)?;
     if r.key.ends_with(".pub") {
         return Err(dom(StatusCode::BAD_REQUEST, "InvalidAccessError", "a public key cannot sign"));
@@ -216,7 +206,7 @@ pub struct Verify {
     data: String,
 }
 
-pub async fn verify(State(app): State<AppState>, p: Principal, Json(r): Json<Verify>) -> Result<Json<Value>, ApiError> {
+pub async fn verify(State(app): State<AppState>, Caller(p): Caller, Json(r): Json<Verify>) -> Result<Json<Value>, ApiError> {
     any_key_role(&app, &p)?;
     check_ecdsa_sha256(&r.algorithm)?;
     let slot = slot_of(&r.key)?;
@@ -234,7 +224,7 @@ pub struct DigestReq {
     data: String,
 }
 
-pub async fn digest(p: Principal, Json(r): Json<DigestReq>) -> Result<Json<Value>, ApiError> {
+pub async fn digest(Caller(p): Caller, Json(r): Json<DigestReq>) -> Result<Json<Value>, ApiError> {
     if matches!(p, Principal::Anonymous) {
         return Err(ApiError::Unauthenticated);
     }
@@ -349,7 +339,7 @@ fn csr_params(r: &Csr) -> Result<rcgen::CertificateParams, ApiError> {
     Ok(params)
 }
 
-pub async fn csr(State(app): State<AppState>, p: Principal, Json(r): Json<Csr>) -> Result<Json<Value>, ApiError> {
+pub async fn csr(State(app): State<AppState>, Caller(p): Caller, Json(r): Json<Csr>) -> Result<Json<Value>, ApiError> {
     let slot = slot_of(&r.key)?;
     app.check(&p, Action::KeySign, &format!("slot-{slot}"))?;
     let params = csr_params(&r)?;

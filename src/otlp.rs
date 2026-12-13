@@ -73,11 +73,15 @@ pub fn parse_headers(s: &str) -> Result<Vec<(String, String)>, String> {
         if k.is_empty() || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
             return Err(format!("EQUUS_OTLP_HEADERS: {k:?} is not a header name"));
         }
-        let v = url::form_urlencoded::parse(format!("v={}", v.trim().replace('+', "%2B")).as_bytes())
-            .next()
-            .map(|(_, v)| v.into_owned())
-            .unwrap_or_default();
-        out.push((k.to_string(), v));
+        // Percent-decoding only: a value may hold `&`, `=` or `+` as they are
+        // (a token, a Basic credential). The value is a secret, so errors name
+        // only the header.
+        // What the HTTP client takes as a header value: printable ASCII and tabs.
+        let v: Vec<u8> = percent_encoding::percent_decode_str(v.trim()).collect();
+        if !v.iter().all(|&b| b == b'\t' || (b' '..=b'~').contains(&b)) {
+            return Err(format!("EQUUS_OTLP_HEADERS: the value of {k} is not printable ASCII once decoded"));
+        }
+        out.push((k.to_string(), String::from_utf8_lossy(&v).into_owned()));
     }
     Ok(out)
 }
@@ -270,5 +274,19 @@ mod tests {
         );
         assert!(parse_headers("novalue").is_err());
         assert!(parse_headers("bad name=x").is_err());
+    }
+
+    #[test]
+    fn header_values_are_percent_decoded_and_nothing_else() {
+        // Found by fuzzing: an `&` in a value cut it short, as if it began
+        // a second form field.
+        assert_eq!(parse_headers("X-Api-Key=ab&cd=e+f").unwrap(), vec![("X-Api-Key".into(), "ab&cd=e+f".into())]);
+        assert_eq!(parse_headers("X-Api-Key=a%26b%2Bc").unwrap(), vec![("X-Api-Key".into(), "a&b+c".into())]);
+        // A value the HTTP client would refuse at startup is refused here,
+        // without echoing the secret.
+        for bad in ["X-Api-Key=a%0Ab", "X-Api-Key=a%00", "X-Api-Key=%FF", "X-Api-Key=caf\u{e9}", "X-Api-Key=%7F"] {
+            let e = parse_headers(bad).unwrap_err();
+            assert!(e.contains("X-Api-Key") && !e.contains('%'), "{bad}: {e}");
+        }
     }
 }

@@ -5,8 +5,7 @@
 //! `service:metrics` (the bearer of EQUUS_METRICS_TOKEN): Prometheus
 //! scrapes with a token, not a session.
 
-use crate::app::{no_store, AppState, Refusal};
-use crate::identity::Principal;
+use crate::app::{no_store, AppState, Caller, Refusal};
 use crate::store::STATUSES;
 use axum::extract::State;
 use axum::http::{header, StatusCode};
@@ -73,7 +72,7 @@ pub async fn broker(app: &AppState) -> Result<Value, String> {
     Ok(broker_snapshot(&varz, &connz))
 }
 
-pub async fn channels(State(app): State<AppState>, p: Principal) -> Result<Response, Refusal> {
+pub async fn channels(State(app): State<AppState>, Caller(p): Caller) -> Result<Response, Refusal> {
     app.role(&p, "admin")?;
     match broker(&app).await {
         Ok(s) => Ok(no_store(s)),
@@ -149,7 +148,7 @@ pub fn broker_metrics(x: &mut Exposition, snapshot: Option<&Value>) {
     }
 }
 
-pub async fn metrics(State(app): State<AppState>, p: Principal) -> Result<Response, Refusal> {
+pub async fn metrics(State(app): State<AppState>, Caller(p): Caller) -> Result<Response, Refusal> {
     app.role(&p, "metrics")?;
     let mut x = Exposition::default();
     if app.cfg.console.nats_monitor.is_some() {
@@ -166,7 +165,7 @@ pub async fn metrics(State(app): State<AppState>, p: Principal) -> Result<Respon
 }
 
 /// What the page needs to know about this deployment.
-pub async fn config(State(app): State<AppState>, p: Principal) -> Result<Response, Refusal> {
+pub async fn config(State(app): State<AppState>, Caller(p): Caller) -> Result<Response, Refusal> {
     app.role(&p, "admin")?;
     let c = &app.cfg.console;
     Ok(no_store(json!({
@@ -180,7 +179,7 @@ pub async fn config(State(app): State<AppState>, p: Principal) -> Result<Respons
 
 /// Who is signed in (the console's own shape; `/auth/me` has the full
 /// principal).
-pub async fn me(State(app): State<AppState>, p: Principal) -> Result<Response, Refusal> {
+pub async fn me(State(app): State<AppState>, Caller(p): Caller) -> Result<Response, Refusal> {
     app.role(&p, "admin")?;
     Ok(no_store(json!({"email": crate::certs::who(&p)})))
 }

@@ -96,7 +96,7 @@ deployment.
 | `EQUUS_ENROLL_AUDIENCE` | the OIDC client id | the audience an enrolment token must carry |
 | `EQUUS_ENROLL_RATE_BURST`, `EQUUS_ENROLL_RATE_PER_MIN` | `10`, `10` | enrolment attempts per client address: a burst, then a steady rate |
 | `EQUUS_ROUTER_NAMES` | empty | the DNS names a `router` certificate may carry, comma-separated; empty refuses the profile |
-| `EQUUS_TRUSTED_PROXY` | empty | addresses or CIDRs of a reverse proxy. Only a request from one of them has its client address taken from the rightmost `X-Forwarded-For` entry. Leave it empty unless every request arrives through that proxy |
+| `EQUUS_TRUSTED_PROXY` | empty | addresses or CIDRs of a reverse proxy (an IPv4-mapped one, `::ffff:10.0.0.1`, is its IPv4 address). Only a request from one of them has its client address taken from the rightmost `X-Forwarded-For` entry. Leave it empty unless every request arrives through that proxy |
 | `EQUUS_TARGETS_DIR` | off | hardware target descriptions, one TOML file each ([deploy/targets](deploy/targets)) |
 | `EQUUS_FLEET_SCAN_SECS` | `15` | how often nodes are asked for `sys/info` and `sys/manifest`; `0` never |
 | `EQUUS_NATS_MONITOR_URL` | off | a NATS server's monitoring port (`http://nats:8222`), for the broker view and the `pubsub_*` metrics |
@@ -533,6 +533,7 @@ cargo test                # unit, router and contract tests (in-memory chip and 
 tests/e2e/run.sh          # one live port: SoftHSM, zenohd, a rosbridge stand-in, a test OIDC provider
 scripts/coverage.sh 88    # line coverage of both together, against the floor CI holds
 cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings
+cargo +nightly fuzz run policy   # fuzz targets for the parsers (fuzz/README.md)
 
 nix build                 # the server (the build runs the tests)
 nix build .#image         # the OCI image (docker-archive): docker load -i result

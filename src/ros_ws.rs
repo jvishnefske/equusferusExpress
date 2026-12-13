@@ -19,7 +19,7 @@
 //! caller is already authenticated here). Messages from rosbridge to the
 //! client pass through: they answer what was allowed.
 
-use crate::app::{ApiError, AppState, Stats};
+use crate::app::{ApiError, AppState, Caller, Stats};
 use crate::identity::Principal;
 use crate::policy::{ros_resource, Action};
 use crate::ws::{self, Ws};
@@ -30,7 +30,7 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use tokio_tungstenite::tungstenite::Message;
 
-pub async fn handler(State(app): State<AppState>, p: Principal, req: Request) -> Result<Response, ApiError> {
+pub async fn handler(State(app): State<AppState>, Caller(p): Caller, req: Request) -> Result<Response, ApiError> {
     if matches!(p, Principal::Anonymous) {
         return Err(ApiError::Unauthenticated);
     }

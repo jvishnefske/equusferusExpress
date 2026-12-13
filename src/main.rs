@@ -14,7 +14,6 @@
 mod admin;
 mod app;
 mod certs;
-mod config;
 #[cfg(test)]
 mod console_tests;
 mod devices;
@@ -22,15 +21,11 @@ mod enroll;
 mod fleet;
 #[cfg(test)]
 mod fleet_tests;
-mod identity;
 mod keys;
 mod live;
 mod metrics;
 mod oidc;
-mod otlp;
-mod policy;
 mod ros_ws;
-mod senml;
 mod sensors;
 mod store;
 mod subtle;
@@ -46,6 +41,7 @@ use app::{App, AppState, Stats};
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
 use axum::Router;
+use equus_express::{config, identity, otlp, policy, senml};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 

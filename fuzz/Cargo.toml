@@ -1,0 +1,39 @@
+[package]
+name = "equus-express-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Its own workspace, so the server's build stays as it is.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+equus-express = { path = ".." }
+base64 = "0.22"
+toml = "0.8"
+http = "1"
+
+[[bin]]
+name = "senml"
+path = "fuzz_targets/senml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy"
+path = "fuzz_targets/policy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "strings"
+path = "fuzz_targets/strings.rs"
+test = false
+doc = false
+bench = false

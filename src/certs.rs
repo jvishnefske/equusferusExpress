@@ -17,7 +17,7 @@
 //! which the policy gives `service:signer` (the bearer of
 //! EQUUS_SIGNER_TOKEN).
 
-use crate::app::{no_store, AppState, Refusal};
+use crate::app::{no_store, AppState, Caller, Refusal};
 use crate::enroll::{certificate_ok, csr_ok, json_object, MAX_BODY, MAX_CERT};
 use crate::identity::Principal;
 use crate::store::{now_rfc3339, uuid, CertRequest};
@@ -68,13 +68,13 @@ fn find<'a>(list: &'a mut [CertRequest], rid: Option<&str>) -> Result<&'a mut Ce
 
 // --- the page -----------------------------------------------------------------
 
-pub async fn list(State(app): State<AppState>, p: Principal) -> Result<Response, Refusal> {
+pub async fn list(State(app): State<AppState>, Caller(p): Caller) -> Result<Response, Refusal> {
     app.role(&p, "admin")?;
     let list = app.requests.load()?;
     Ok(no_store(Value::Array(list.iter().rev().map(CertRequest::public).collect())))
 }
 
-pub async fn request(State(app): State<AppState>, p: Principal, headers: HeaderMap, body: Bytes) -> Result<Response, Refusal> {
+pub async fn request(State(app): State<AppState>, Caller(p): Caller, headers: HeaderMap, body: Bytes) -> Result<Response, Refusal> {
     app.role(&p, "admin")?;
     json_request(&headers)?;
     if body.len() > MAX_BODY {
@@ -125,7 +125,12 @@ pub async fn request(State(app): State<AppState>, p: Principal, headers: HeaderM
 /// The owner gives up on an open request. For `signing` the signer may
 /// already have issued the certificate; the page asks the owner to check
 /// there first.
-pub async fn cancel(State(app): State<AppState>, p: Principal, Path(rid): Path<String>, headers: HeaderMap) -> Result<Response, Refusal> {
+pub async fn cancel(
+    State(app): State<AppState>,
+    Caller(p): Caller,
+    Path(rid): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, Refusal> {
     app.role(&p, "admin")?;
     json_request(&headers)?;
     let (r, was) = app.requests.update(|l| {
@@ -142,7 +147,7 @@ pub async fn cancel(State(app): State<AppState>, p: Principal, Path(rid): Path<S
     Ok(no_store(r.public()))
 }
 
-pub async fn download(State(app): State<AppState>, p: Principal, Path(rid): Path<String>) -> Result<Response, Refusal> {
+pub async fn download(State(app): State<AppState>, Caller(p): Caller, Path(rid): Path<String>) -> Result<Response, Refusal> {
     app.role(&p, "admin")?;
     let found = app.requests.load()?.into_iter().find(|r| rid_ok(&rid) && r.rid == rid && r.status == "issued");
     let (Some(r), true) = (&found, found.as_ref().is_some_and(|r| r.certificate.is_some())) else {
@@ -163,7 +168,7 @@ pub async fn download(State(app): State<AppState>, p: Principal, Path(rid): Path
 
 /// What is waiting, without the requests themselves: the signer gets a
 /// request from the claim, so it cannot sign without claiming.
-pub async fn signer_pending(State(app): State<AppState>, p: Principal) -> Result<Response, Refusal> {
+pub async fn signer_pending(State(app): State<AppState>, Caller(p): Caller) -> Result<Response, Refusal> {
     app.role(&p, "signer")?;
     let list = app.requests.load()?;
     Ok(no_store(Value::Array(
@@ -171,7 +176,7 @@ pub async fn signer_pending(State(app): State<AppState>, p: Principal) -> Result
     )))
 }
 
-pub async fn signer_claim(State(app): State<AppState>, p: Principal, body: Bytes) -> Result<Response, Refusal> {
+pub async fn signer_claim(State(app): State<AppState>, Caller(p): Caller, body: Bytes) -> Result<Response, Refusal> {
     app.role(&p, "signer")?;
     let body = json_object(&body)?;
     let r = app.requests.update(|l| {
@@ -187,7 +192,7 @@ pub async fn signer_claim(State(app): State<AppState>, p: Principal, body: Bytes
     Ok(no_store(json!({"rid": r.rid, "identity": r.identity, "csr": r.csr})))
 }
 
-pub async fn signer_result(State(app): State<AppState>, p: Principal, body: Bytes) -> Result<Response, Refusal> {
+pub async fn signer_result(State(app): State<AppState>, Caller(p): Caller, body: Bytes) -> Result<Response, Refusal> {
     app.role(&p, "signer")?;
     if body.len() > MAX_CERT + 4096 {
         return Err(Refusal::new(StatusCode::PAYLOAD_TOO_LARGE, "bad body"));

@@ -118,6 +118,16 @@ impl Cidr {
             Some(b) => b.trim().parse::<u8>().ok().filter(|b| *b <= max).ok_or_else(|| format!("bad prefix length: {s}"))?,
             None => max,
         };
+        // `contains` sees an IPv4-mapped peer (::ffff:a.b.c.d) as the IPv4
+        // address it is, so a block written in that form is the IPv4 block.
+        if let std::net::IpAddr::V6(v6) = addr {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                if bits < 96 {
+                    return Err(format!("an IPv4-mapped block is /96 or longer (write the IPv4 block): {s}"));
+                }
+                return Ok(Cidr { addr: std::net::IpAddr::V4(v4), bits: bits - 96 });
+            }
+        }
         Ok(Cidr { addr, bits })
     }
 
@@ -374,5 +384,21 @@ mod tests {
         for bad in ["traefik", "10.0.0.0/33", "10.0.0.0/x", ""] {
             assert!(Cidr::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn an_ipv4_mapped_block_is_the_ipv4_block() {
+        // Found by fuzzing: a proxy written as ::ffff:10.0.0.1 matched nobody,
+        // not even itself, since peers are compared as IPv4.
+        let one = Cidr::parse("::ffff:10.0.0.1").unwrap();
+        assert_eq!(one, Cidr::parse("10.0.0.1/32").unwrap());
+        assert!(one.contains("10.0.0.1".parse().unwrap()) && one.contains("::ffff:10.0.0.1".parse().unwrap()));
+        assert!(!one.contains("10.0.0.2".parse().unwrap()));
+        let net = Cidr::parse("::ffff:10.42.0.0/112").unwrap();
+        assert_eq!(net, Cidr::parse("10.42.0.0/16").unwrap());
+        assert!(net.contains("::ffff:10.42.7.1".parse().unwrap()) && !net.contains("10.43.0.1".parse().unwrap()));
+        // Shorter than /96 it would reach outside the IPv4 space.
+        assert!(Cidr::parse("::ffff:10.0.0.0/95").is_err());
+        assert!(Cidr::parse("::/0").unwrap().contains("fe80::1".parse().unwrap()));
     }
 }
