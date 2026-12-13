@@ -1,7 +1,7 @@
 //! The admin interface (a page and its JSON), the sign-in routes, health,
 //! and the headers every answer carries.
 
-use crate::app::{cookie, session_cookie, ApiError, AppState, Stats};
+use crate::app::{cookie, session_cookie, ApiError, AppState, Caller, Stats};
 use crate::identity::Principal;
 use crate::oidc::{LOGIN_COOKIE, SESSION_COOKIE};
 use axum::extract::{Path, Query, Request, State};
@@ -17,7 +17,7 @@ const ADMIN_JS: &str = include_str!("../static/admin.js");
 const ADMIN_CSS: &str = include_str!("../static/admin.css");
 const SUBTLE_JS: &str = include_str!("../static/subtle-remote.js");
 
-pub async fn page(State(app): State<AppState>, p: Principal) -> Result<Response, ApiError> {
+pub async fn page(State(app): State<AppState>, Caller(p): Caller) -> Result<Response, ApiError> {
     if matches!(p, Principal::Anonymous) && app.oidc.is_some() {
         return Ok(Redirect::to("/login?next=/admin").into_response());
     }
@@ -37,7 +37,7 @@ pub async fn asset(Path(name): Path<String>) -> Response {
     ([(header::CONTENT_TYPE, ty), (header::CACHE_CONTROL, "no-cache")], body).into_response()
 }
 
-pub async fn status(State(app): State<AppState>, p: Principal) -> Result<Json<Value>, ApiError> {
+pub async fn status(State(app): State<AppState>, Caller(p): Caller) -> Result<Json<Value>, ApiError> {
     app.role(&p, "admin")?;
     let (grants, denies) = app.policy.summary();
     let s = &app.stats;
@@ -72,14 +72,14 @@ pub struct Limit {
     limit: Option<usize>,
 }
 
-pub async fn audit(State(app): State<AppState>, p: Principal, Query(q): Query<Limit>) -> Result<Json<Value>, ApiError> {
+pub async fn audit(State(app): State<AppState>, Caller(p): Caller, Query(q): Query<Limit>) -> Result<Json<Value>, ApiError> {
     app.role(&p, "admin")?;
     let (entries, allowed, denied) = app.audit.snapshot(q.limit.unwrap_or(200).min(1000));
     Ok(Json(json!({"entries": entries, "allowed": allowed, "denied": denied})))
 }
 
 /// The newest lines of the event journal (audit.log), newest first.
-pub async fn journal(State(app): State<AppState>, p: Principal, Query(q): Query<Limit>) -> Result<Json<Value>, ApiError> {
+pub async fn journal(State(app): State<AppState>, Caller(p): Caller, Query(q): Query<Limit>) -> Result<Json<Value>, ApiError> {
     app.role(&p, "admin")?;
     Ok(Json(json!({"entries": app.journal.recent(q.limit.unwrap_or(200).min(500))})))
 }
@@ -212,7 +212,7 @@ pub async fn signed_out(State(app): State<AppState>) -> Html<String> {
     ))
 }
 
-pub async fn me(p: Principal) -> Json<Value> {
+pub async fn me(Caller(p): Caller) -> Json<Value> {
     Json(json!({"principal": p, "label": p.label()}))
 }
 

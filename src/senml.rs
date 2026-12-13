@@ -161,6 +161,15 @@ fn num(f: &Fields, k: &str) -> Result<Option<f64>, Error> {
     }
 }
 
+/// Two finite numbers can still add up past f64::MAX.
+fn finite(x: f64, what: &str) -> Result<f64, Error> {
+    if x.is_finite() {
+        Ok(x)
+    } else {
+        err(format!("{what} is not a finite number"))
+    }
+}
+
 fn text<'a>(f: &'a Fields, k: &str) -> Result<Option<&'a str>, Error> {
     match f.get(k) {
         None => Ok(None),
@@ -259,9 +268,9 @@ pub fn resolve(records: Vec<Fields>) -> Result<Vec<Reading>, Error> {
             return Err(at(format!("time {t} is out of range")));
         }
         let value = if let Some(v) = num(f, "v").map_err(|e| at(e.0))? {
-            Measured::Number(bv + v)
+            Measured::Number(finite(bv + v, "bv + v").map_err(|e| at(e.0))?)
         } else if let Some(s) = num(f, "s").map_err(|e| at(e.0))? {
-            Measured::Sum(bs + s)
+            Measured::Sum(finite(bs + s, "bs + s").map_err(|e| at(e.0))?)
         } else {
             Measured::Other
         };
@@ -354,6 +363,14 @@ mod tests {
         assert!(parse_json(many.as_bytes()).unwrap_err().0.contains("at most"), "refused at decoding");
         let big = format!("[{}]", vec![r#"{}"#; MAX_BODY / 2].join(","));
         assert!(parse_json(big.as_bytes()).unwrap_err().0.contains("bytes"));
+    }
+
+    #[test]
+    fn a_base_value_and_value_that_overflow_are_refused() {
+        // Found by fuzzing: each is finite, their sum is infinite.
+        assert_eq!(json(r#"[{"bv":1e308,"n":"a","v":1e308}]"#), Err(Error("record 0: bv + v is not a finite number".into())));
+        assert_eq!(json(r#"[{"bs":-1e308,"n":"a","s":-1e308}]"#), Err(Error("record 0: bs + s is not a finite number".into())));
+        assert!(json(r#"[{"bv":1e308,"n":"a","v":-1e308}]"#).is_ok());
     }
 
     #[test]

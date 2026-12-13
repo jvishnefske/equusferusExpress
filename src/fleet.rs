@@ -14,8 +14,7 @@
 //! *specialization* is the target whose `chips` patterns match the chip or
 //! the board the node reports.
 
-use crate::app::{AppState, Refusal};
-use crate::identity::Principal;
+use crate::app::{AppState, Caller, Refusal};
 use crate::policy::glob;
 use crate::store::{now_secs, JsonFile, StoreError};
 use axum::body::Bytes;
@@ -507,26 +506,26 @@ fn listing(app: &AppState) -> Value {
 }
 
 /// `GET /api/nodes`: every node heard, online or not.
-pub async fn nodes(State(app): State<AppState>, p: Principal) -> Result<Response, Refusal> {
+pub async fn nodes(State(app): State<AppState>, Caller(p): Caller) -> Result<Response, Refusal> {
     app.role(&p, "fleet")?;
     Ok(Json(listing(&app)).into_response())
 }
 
 /// `GET /api/nodes/<id>`
-pub async fn node(State(app): State<AppState>, p: Principal, Path(id): Path<String>) -> Result<Response, Refusal> {
+pub async fn node(State(app): State<AppState>, Caller(p): Caller, Path(id): Path<String>) -> Result<Response, Refusal> {
     app.role(&p, "fleet")?;
     let n = app.fleet.get(&id).ok_or_else(|| Refusal::new(StatusCode::NOT_FOUND, "no node with that id"))?;
     Ok(Json(app.fleet.view(&n)).into_response())
 }
 
 /// `GET /api/targets`: the hardware targets this server knows.
-pub async fn targets(State(app): State<AppState>, p: Principal) -> Result<Response, Refusal> {
+pub async fn targets(State(app): State<AppState>, Caller(p): Caller) -> Result<Response, Refusal> {
     app.role(&p, "fleet")?;
     Ok(Json(json!({"targets": app.fleet.targets})).into_response())
 }
 
 /// `POST /api/nodes/scan`: scan now, and answer with the listing.
-pub async fn rescan(State(app): State<AppState>, p: Principal) -> Result<Response, Refusal> {
+pub async fn rescan(State(app): State<AppState>, Caller(p): Caller) -> Result<Response, Refusal> {
     app.role(&p, "admin")?;
     scan_now(&app).await.map_err(|e| Refusal::new(StatusCode::SERVICE_UNAVAILABLE, format!("the scan failed: {e}")))?;
     Ok(Json(listing(&app)).into_response())
@@ -535,7 +534,7 @@ pub async fn rescan(State(app): State<AppState>, p: Principal) -> Result<Respons
 /// `PUT /api/nodes/<id>/labels` `{labels: [...]}`
 pub async fn set_labels(
     State(app): State<AppState>,
-    p: Principal,
+    Caller(p): Caller,
     Path(id): Path<String>,
     headers: HeaderMap,
     body: Bytes,

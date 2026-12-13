@@ -51,6 +51,7 @@ toml = "0.8"
 base64 = "0.22"
 rand = "0.8"
 url = "2"
+percent-encoding = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

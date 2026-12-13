@@ -27,7 +27,7 @@
 //! when they are UTF-8, else base64 (`"encoding":"base64"`). A reply from a
 //! queryable is passed on only if the caller may read its key too.
 
-use crate::app::{ApiError, AppState, Stats};
+use crate::app::{ApiError, AppState, Caller, Stats};
 use crate::identity::Principal;
 use crate::policy::Action;
 use crate::ws::{self, Ws};
@@ -60,7 +60,7 @@ enum Req {
     Get { id: u64, key: String, timeout_ms: Option<u64> },
 }
 
-pub async fn handler(State(app): State<AppState>, p: Principal, req: Request) -> Result<Response, ApiError> {
+pub async fn handler(State(app): State<AppState>, Caller(p): Caller, req: Request) -> Result<Response, ApiError> {
     if matches!(p, Principal::Anonymous) {
         return Err(ApiError::Unauthenticated);
     }

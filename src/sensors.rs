@@ -3,8 +3,7 @@
 //! numbers go out as OpenTelemetry metrics (otlp.rs) and the latest value
 //! of each is kept for the admin page.
 
-use crate::app::{ApiError, AppState};
-use crate::identity::Principal;
+use crate::app::{ApiError, AppState, Caller};
 use crate::otlp::Point;
 use crate::senml::{self, Measured};
 use axum::body::Bytes;
@@ -14,7 +13,7 @@ use axum::Json;
 use rusqlite::params;
 use serde_json::{json, Value};
 
-pub async fn ingest(State(app): State<AppState>, p: Principal, headers: HeaderMap, body: Bytes) -> Result<Json<Value>, ApiError> {
+pub async fn ingest(State(app): State<AppState>, Caller(p): Caller, headers: HeaderMap, body: Bytes) -> Result<Json<Value>, ApiError> {
     let d = crate::devices::device(&app, &p)?;
     let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     let ct = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
@@ -85,7 +84,7 @@ pub async fn ingest(State(app): State<AppState>, p: Principal, headers: HeaderMa
     Ok(Json(json!({"accepted": accepted, "skipped": skipped, "exported": exported, "dropped": dropped})))
 }
 
-pub async fn admin_latest(State(app): State<AppState>, p: Principal) -> Result<Json<Value>, ApiError> {
+pub async fn admin_latest(State(app): State<AppState>, Caller(p): Caller) -> Result<Json<Value>, ApiError> {
     app.role(&p, "admin")?;
     let rows = app
         .db

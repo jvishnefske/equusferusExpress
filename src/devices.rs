@@ -3,7 +3,7 @@
 //! certificate says, not what an `X-Device-Id` header claims. The admin
 //! routes, open before, need the `admin` role.
 
-use crate::app::{client_ip, ApiError, AppState, ConnInfo};
+use crate::app::{client_ip, ApiError, AppState, Caller, ConnInfo};
 use crate::identity::{Device, Principal};
 use axum::extract::{Path, Query, State};
 use axum::{Extension, Json};
@@ -145,7 +145,7 @@ pub async fn register(
     State(app): State<AppState>,
     Extension(conn): Extension<ConnInfo>,
     headers: axum::http::HeaderMap,
-    p: Principal,
+    Caller(p): Caller,
     Json(r): Json<Registration>,
 ) -> Result<Json<Value>, ApiError> {
     let d = device(&app, &p)?;
@@ -166,7 +166,7 @@ pub async fn register(
     Ok(Json(json!({"status": "success", "message": "Device registered successfully."})))
 }
 
-pub async fn info(State(app): State<AppState>, p: Principal) -> Result<Json<Value>, ApiError> {
+pub async fn info(State(app): State<AppState>, Caller(p): Caller) -> Result<Json<Value>, ApiError> {
     let d = device(&app, &p)?;
     let id = d.id.clone();
     let row = app
@@ -201,7 +201,7 @@ pub struct Telemetry {
     data: Value,
 }
 
-pub async fn telemetry(State(app): State<AppState>, p: Principal, Json(t): Json<Telemetry>) -> Result<Json<Value>, ApiError> {
+pub async fn telemetry(State(app): State<AppState>, Caller(p): Caller, Json(t): Json<Telemetry>) -> Result<Json<Value>, ApiError> {
     let d = device(&app, &p)?;
     same_device(t.device_id.as_deref(), &d)?;
     let (id, ts, data) = (d.id.clone(), ts_text(&t.timestamp), t.data.to_string());
@@ -229,7 +229,7 @@ pub struct Status {
     details: Option<Value>,
 }
 
-pub async fn status(State(app): State<AppState>, p: Principal, Json(s): Json<Status>) -> Result<Json<Value>, ApiError> {
+pub async fn status(State(app): State<AppState>, Caller(p): Caller, Json(s): Json<Status>) -> Result<Json<Value>, ApiError> {
     let d = device(&app, &p)?;
     same_device(s.device_id.as_deref(), &d)?;
     if s.status.len() > 64 {
@@ -248,7 +248,7 @@ pub async fn status(State(app): State<AppState>, p: Principal, Json(s): Json<Sta
     Ok(Json(json!({"status": "success", "message": "Status updated"})))
 }
 
-pub async fn config(State(app): State<AppState>, p: Principal, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+pub async fn config(State(app): State<AppState>, Caller(p): Caller, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
     let d = device(&app, &p)?;
     if id != d.id {
         return Err(ApiError::Forbidden("Access denied: Device ID mismatch.".into()));
@@ -264,7 +264,7 @@ pub async fn config(State(app): State<AppState>, p: Principal, Path(id): Path<St
     Ok(Json(json!({"device_id": d.id, "config": config})))
 }
 
-pub async fn admin_devices(State(app): State<AppState>, p: Principal) -> Result<Json<Value>, ApiError> {
+pub async fn admin_devices(State(app): State<AppState>, Caller(p): Caller) -> Result<Json<Value>, ApiError> {
     app.role(&p, "admin")?;
     let devices = app
         .db
@@ -295,7 +295,7 @@ pub struct Limit {
 
 pub async fn admin_telemetry(
     State(app): State<AppState>,
-    p: Principal,
+    Caller(p): Caller,
     Path(id): Path<String>,
     Query(q): Query<Limit>,
 ) -> Result<Json<Value>, ApiError> {
