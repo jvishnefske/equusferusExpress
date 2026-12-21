@@ -123,7 +123,7 @@ pub fn user(email: &str, groups: &[&str]) -> User {
         sub: format!("sub-{email}"),
         email: Some(email.into()),
         name: None,
-        groups: groups.iter().map(|g| g.to_string()).collect(),
+        groups: groups.iter().map(ToString::to_string).collect(),
         via: "session",
     }
 }

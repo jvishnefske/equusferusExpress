@@ -202,79 +202,116 @@ fn quantity_of(n: Option<&str>, bn: &str) -> String {
     }
 }
 
+/// The base fields in force: each record may replace them for itself and
+/// the records after it.
+#[derive(Default)]
+struct Base {
+    n: String,
+    t: f64,
+    u: Option<String>,
+    v: f64,
+    s: f64,
+}
+
+/// Checks a record's header (must-understand fields, version) and folds its
+/// base fields into `base`.
+fn read_base(f: &Fields, base: &mut Base) -> Result<(), Error> {
+    if let Some(k) = f.keys().find(|k| k.ends_with('_') && !KNOWN.contains(&k.as_str())) {
+        return err(format!("must-understand field {k:?}"));
+    }
+    if let Some(v) = num(f, "bver")? {
+        if v > SUPPORTED_VERSION as f64 {
+            return err(format!("bver {v} is newer than {SUPPORTED_VERSION}"));
+        }
+    }
+    if let Some(n) = text(f, "bn")? {
+        base.n = n.to_string();
+    }
+    if let Some(t) = num(f, "bt")? {
+        base.t = t;
+    }
+    if let Some(u) = text(f, "bu")? {
+        base.u = Some(u.to_string());
+    }
+    if let Some(v) = num(f, "bv")? {
+        base.v = v;
+    }
+    if let Some(s) = num(f, "bs")? {
+        base.s = s;
+    }
+    Ok(())
+}
+
+/// The value a record carries, with the base value or sum added.
+fn measured(f: &Fields, base: &Base) -> Result<Measured, Error> {
+    if let Some(v) = num(f, "v")? {
+        Ok(Measured::Number(finite(base.v + v, "bv + v")?))
+    } else if let Some(s) = num(f, "s")? {
+        Ok(Measured::Sum(finite(base.s + s, "bs + s")?))
+    } else {
+        Ok(Measured::Other)
+    }
+}
+
+/// The record's time in seconds since the epoch; relative times count from `now`.
+fn time_of(f: &Fields, base: &Base, now: f64) -> Result<f64, Error> {
+    let mut t = base.t + num(f, "t")?.unwrap_or(0.0);
+    if t < RELATIVE_LIMIT {
+        t += now;
+    }
+    if !(0.0..1e11).contains(&t) {
+        return err(format!("time {t} is out of range"));
+    }
+    Ok(t)
+}
+
+/// The record's unit, else the base unit; checked.
+fn unit_of(f: &Fields, base: &Base) -> Result<Option<String>, Error> {
+    let unit = match text(f, "u")? {
+        Some(u) => Some(u.to_string()),
+        None => base.u.clone(),
+    };
+    match &unit {
+        Some(u) if !valid_unit(u) => err(format!("unit {u:?} is not a SenML unit")),
+        _ => Ok(unit),
+    }
+}
+
+/// Turns one record into a reading; a record of base fields only gives none.
+fn reading(f: &Fields, base: &Base, now: f64) -> Result<Option<Reading>, Error> {
+    let kinds = ["v", "vs", "vb", "vd", "s"].iter().filter(|k| f.contains_key(**k)).count();
+    if kinds == 0 {
+        if f.keys().all(|k| k.starts_with('b')) {
+            return Ok(None);
+        }
+        return err("no value (v, vs, vb, vd or s)");
+    }
+    if kinds > 1 {
+        return err("more than one value");
+    }
+    let n = text(f, "n")?;
+    let name = format!("{}{}", base.n, n.unwrap_or(""));
+    if !valid_name(&name) {
+        return err(format!("name {name:?} is not a SenML name"));
+    }
+    let unit = unit_of(f, base)?;
+    let t = time_of(f, base, now)?;
+    let value = measured(f, base)?;
+    Ok(Some(Reading { quantity: quantity_of(n, &base.n), name, unit, value, time_ns: (t * 1e9) as u128 }))
+}
+
 /// Resolves a pack into readings.
 pub fn resolve(records: Vec<Fields>) -> Result<Vec<Reading>, Error> {
     too_many(records.len())?;
-    let (mut bn, mut bt, mut bu, mut bv, mut bs) = (String::new(), 0.0, None::<String>, 0.0, 0.0);
+    let mut base = Base::default();
     let now = now();
     let mut out = Vec::with_capacity(records.len());
     for (i, f) in records.iter().enumerate() {
         let at = |m: String| Error(format!("record {i}: {m}"));
-        for k in f.keys() {
-            if k.ends_with('_') && !KNOWN.contains(&k.as_str()) {
-                return Err(at(format!("must-understand field {k:?}")));
-            }
+        read_base(f, &mut base).map_err(|e| at(e.0))?;
+        if let Some(r) = reading(f, &base, now).map_err(|e| at(e.0))? {
+            out.push(r);
         }
-        if let Some(v) = num(f, "bver").map_err(|e| at(e.0))? {
-            if v > SUPPORTED_VERSION as f64 {
-                return Err(at(format!("bver {v} is newer than {SUPPORTED_VERSION}")));
-            }
-        }
-        if let Some(n) = text(f, "bn").map_err(|e| at(e.0))? {
-            bn = n.to_string();
-        }
-        if let Some(t) = num(f, "bt").map_err(|e| at(e.0))? {
-            bt = t;
-        }
-        if let Some(u) = text(f, "bu").map_err(|e| at(e.0))? {
-            bu = Some(u.to_string());
-        }
-        if let Some(v) = num(f, "bv").map_err(|e| at(e.0))? {
-            bv = v;
-        }
-        if let Some(s) = num(f, "bs").map_err(|e| at(e.0))? {
-            bs = s;
-        }
-        let kinds = ["v", "vs", "vb", "vd", "s"].iter().filter(|k| f.contains_key(**k)).count();
-        if kinds == 0 {
-            // A record of base fields only.
-            if f.keys().all(|k| k.starts_with('b')) {
-                continue;
-            }
-            return Err(at("no value (v, vs, vb, vd or s)".into()));
-        }
-        if kinds > 1 {
-            return Err(at("more than one value".into()));
-        }
-        let n = text(f, "n").map_err(|e| at(e.0))?;
-        let name = format!("{bn}{}", n.unwrap_or(""));
-        if !valid_name(&name) {
-            return Err(at(format!("name {name:?} is not a SenML name")));
-        }
-        let unit = match text(f, "u").map_err(|e| at(e.0))? {
-            Some(u) => Some(u.to_string()),
-            None => bu.clone(),
-        };
-        if let Some(u) = &unit {
-            if !valid_unit(u) {
-                return Err(at(format!("unit {u:?} is not a SenML unit")));
-            }
-        }
-        let mut t = bt + num(f, "t").map_err(|e| at(e.0))?.unwrap_or(0.0);
-        if t < RELATIVE_LIMIT {
-            t += now;
-        }
-        if !(0.0..1e11).contains(&t) {
-            return Err(at(format!("time {t} is out of range")));
-        }
-        let value = if let Some(v) = num(f, "v").map_err(|e| at(e.0))? {
-            Measured::Number(finite(bv + v, "bv + v").map_err(|e| at(e.0))?)
-        } else if let Some(s) = num(f, "s").map_err(|e| at(e.0))? {
-            Measured::Sum(finite(bs + s, "bs + s").map_err(|e| at(e.0))?)
-        } else {
-            Measured::Other
-        };
-        out.push(Reading { quantity: quantity_of(n, &bn), name, unit, value, time_ns: (t * 1e9) as u128 });
     }
     Ok(out)
 }

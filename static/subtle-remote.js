@@ -21,22 +21,29 @@ function toBytes(data) {
   throw new TypeError("data must be a BufferSource (ArrayBuffer or a view of one)");
 }
 
+// Drops trailing "=" padding without a backtracking regex.
+function stripPadding(s) {
+  let end = s.length;
+  while (end > 0 && s[end - 1] === "=") end--;
+  return s.slice(0, end);
+}
+
 export function b64url(data) {
   const b = toBytes(data);
   let s = "";
-  for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode(...b.subarray(i, i + 0x8000));
-  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  for (let i = 0; i < b.length; i += 0x8000) s += String.fromCodePoint(...b.subarray(i, i + 0x8000));
+  return stripPadding(btoa(s).replaceAll("+", "-").replaceAll("/", "_"));
 }
 
 export function fromB64url(s) {
-  const t = s.replace(/-/g, "+").replace(/_/g, "/");
+  const t = s.replaceAll("-", "+").replaceAll("_", "/");
   const bin = atob(t + "===".slice((t.length + 3) % 4));
   const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.codePointAt(i);
   return out.buffer;
 }
 
-const keyId = (key) => (typeof key === "string" ? key : key && key.id);
+const keyId = (key) => (typeof key === "string" ? key : key?.id);
 
 export class RemoteSubtle {
   constructor(base = "/api/subtle", { bearer } = {}) {

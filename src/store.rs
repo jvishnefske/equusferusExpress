@@ -155,14 +155,14 @@ impl Requests {
     }
 
     pub fn load(&self) -> Result<Vec<CertRequest>, StoreError> {
-        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _g = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         self.read()
     }
 
     /// Reads the list, lets `f` change it, and saves it when `f` says so
     /// (`Ok((value, true))`). One writer at a time.
     pub fn update<T, E: From<StoreError>>(&self, f: impl FnOnce(&mut Vec<CertRequest>) -> Result<(T, bool), E>) -> Result<T, E> {
-        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _g = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut list = self.read()?;
         let (value, changed) = f(&mut list)?;
         if changed {
@@ -196,14 +196,14 @@ impl<T: Default + serde::Serialize + serde::de::DeserializeOwned> JsonFile<T> {
     }
 
     pub fn load(&self) -> Result<T, StoreError> {
-        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _g = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         self.read()
     }
 
     /// Reads the document, lets `f` change it, and saves it when `f` says
     /// so (`Ok((value, true))`). One writer at a time.
     pub fn update<V, E: From<StoreError>>(&self, f: impl FnOnce(&mut T) -> Result<(V, bool), E>) -> Result<V, E> {
-        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _g = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut doc = self.read()?;
         let (value, changed) = f(&mut doc)?;
         if changed {
@@ -254,7 +254,7 @@ impl Journal {
             }
         }
         {
-            let mut r = self.recent.lock().unwrap_or_else(|p| p.into_inner());
+            let mut r = self.recent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if r.len() == RECENT {
                 r.pop_front();
             }
@@ -282,7 +282,7 @@ impl Journal {
 
     /// The newest lines, newest first.
     pub fn recent(&self, limit: usize) -> Vec<Value> {
-        self.recent.lock().unwrap_or_else(|p| p.into_inner()).iter().rev().take(limit).cloned().collect()
+        self.recent.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().rev().take(limit).cloned().collect()
     }
 }
 

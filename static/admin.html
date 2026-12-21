@@ -47,7 +47,7 @@
     <form id="cert-form">
       <label>Identity (equal to the request's common name) <input name="identity" pattern="[a-z0-9][a-z0-9-]{0,62}" required autocomplete="off"></label>
       <label>Certificate request (PEM) <textarea name="csr" rows="6" required spellcheck="false"></textarea></label>
-      <button type="submit">Queue request</button> <span id="cert-msg" class="muted" role="status"></span>
+      <button type="submit">Queue request</button> <output id="cert-msg" class="muted"></output>
     </form>
     <h2>Requests</h2>
     <p class="muted">pending: waiting for the signer. signing: the signer has claimed it; it never goes back to pending by itself, so a request that stays in signing needs a look at the signer before you cancel it. Enrolments (<code>mwctl enroll</code>) appear here as issued.</p>
