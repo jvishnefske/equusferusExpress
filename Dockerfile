@@ -15,8 +15,8 @@ FROM debian:bookworm-slim
 # own module can be mounted and named by EQUUS_PKCS11_MODULE.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl libtpm2-pkcs11-1 softhsm2 \
- && rm -rf /var/lib/apt/lists/*
-RUN useradd --system --create-home --home-dir /var/lib/equus-express equus
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --system --create-home --home-dir /var/lib/equus-express equus
 COPY --from=build /src/target/release/equus-express /usr/local/bin/equus-express
 USER equus
 WORKDIR /var/lib/equus-express

@@ -230,7 +230,7 @@ impl Enroll {
     pub fn rate_limited(&self, addr: IpAddr, burst: u32, per_min: u32, now: Instant) -> bool {
         let burst = f64::from(burst);
         let refill = |(tokens, at): (f64, Instant)| (tokens + now.duration_since(at).as_secs_f64() * f64::from(per_min) / 60.0).min(burst);
-        let mut b = self.buckets.lock().unwrap_or_else(|p| p.into_inner());
+        let mut b = self.buckets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if b.len() > 1000 {
             b.retain(|_, v| refill(*v) < burst);
         }
@@ -414,13 +414,13 @@ pub async fn enroll(
             );
             return Ok(no_store(json!({"certificate": p.certificate, "ca": ca, "serial": p.serial})));
         }
-        if !app.enroll.in_flight.lock().unwrap_or_else(|p| p.into_inner()).insert(id.clone()) {
+        if !app.enroll.in_flight.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id.clone()) {
             return Err(Refusal::new(StatusCode::CONFLICT, "this request_id is being signed right now; retry in a moment"));
         }
     }
     let signed = sign_with_pki(&app, &csr, &cn, plan.sans.as_deref()).await;
     if let Some(id) = &request_id {
-        app.enroll.in_flight.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
+        app.enroll.in_flight.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id);
     }
     let certificate = match signed {
         Ok(c) => c,

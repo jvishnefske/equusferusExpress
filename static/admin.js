@@ -1,4 +1,4 @@
-import { RemoteSubtle } from "/static/subtle-remote.js";
+import { RemoteSubtle } from "./subtle-remote.js";
 
 const subtle = new RemoteSubtle();
 const $ = (id) => document.getElementById(id);
@@ -90,26 +90,48 @@ function loadPanels() {
 
 const STUCK_MS = 10 * 60 * 1000; // a signer polls every few seconds; ten minutes in signing is not normal
 
+// A form field as text; a File (never expected here) reads as empty.
+function formText(form, name) {
+  const v = form.get(name);
+  return typeof v === "string" ? v : "";
+}
+
+function isStuck(r) {
+  return r.status === "signing" && Boolean(r.claimed_at) && Date.now() - Date.parse(r.claimed_at) > STUCK_MS;
+}
+
+function certStatus(r, stuck) {
+  let status = r.status;
+  if (r.status === "signing" && r.claimed_at) status += ` since ${r.claimed_at.slice(11, 19)}`;
+  if (r.error) status += ` (${r.error})`;
+  if (r.note) status += ` (note: ${r.note})`;
+  if (stuck) status += " (stuck?)";
+  return status;
+}
+
+function certActions(r) {
+  const act = el("span");
+  if (r.status === "pending" || r.status === "signing") {
+    const b = el("button", "cancel");
+    b.addEventListener("click", () => cancelRequest(r).catch(showError));
+    act.append(b);
+  }
+  return act;
+}
+
+function certDownload(r) {
+  const cert = el("span");
+  if (r.status === "issued") cert.append(el("a", "download .crt", { href: `/api/certs/${encodeURIComponent(r.rid)}/cert.pem` }));
+  return cert;
+}
+
 async function loadCerts() {
   const list = await get("/api/certs");
   const tbody = $("cert-rows");
   tbody.replaceChildren();
   for (const r of list) {
-    const stuck = r.status === "signing" && r.claimed_at && Date.now() - Date.parse(r.claimed_at) > STUCK_MS;
-    let status = r.status;
-    if (r.status === "signing" && r.claimed_at) status += ` since ${r.claimed_at.slice(11, 19)}`;
-    if (r.error) status += ` (${r.error})`;
-    if (r.note) status += ` (note: ${r.note})`;
-    if (stuck) status += " (stuck?)";
-    const cert = el("span");
-    if (r.status === "issued") cert.append(el("a", "download .crt", { href: `/api/certs/${encodeURIComponent(r.rid)}/cert.pem` }));
-    const act = el("span");
-    if (r.status === "pending" || r.status === "signing") {
-      const b = el("button", "cancel");
-      b.addEventListener("click", () => cancelRequest(r).catch(showError));
-      act.append(b);
-    }
-    tbody.append(row([r.requested_at.replace("T", " ").slice(0, 19), r.requested_by, r.identity, el("span", status, stuck ? { class: "bad" } : {}), r.serial || "", cert, act]));
+    const stuck = isStuck(r);
+    tbody.append(row([r.requested_at.replace("T", " ").slice(0, 19), r.requested_by, r.identity, el("span", certStatus(r, stuck), stuck ? { class: "bad" } : {}), r.serial || "", certDownload(r), certActions(r)]));
   }
 }
 
@@ -230,7 +252,7 @@ document.addEventListener("DOMContentLoaded", () => {
   $("csr-form").addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const f = new FormData(ev.target);
-    const list = (k) => String(f.get(k) || "").split(",").map((s) => s.trim()).filter(Boolean);
+    const list = (k) => formText(f, k).split(",").map((s) => s.trim()).filter(Boolean);
     try {
       const pem = await subtle.csr(ev.target.dataset.key,
         { commonName: f.get("commonName"), organization: f.get("organization") || undefined },
@@ -244,7 +266,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const f = new FormData(ev.target);
     $("cert-msg").textContent = "";
     try {
-      await send("/api/certs", { identity: String(f.get("identity")).trim(), csr: String(f.get("csr")).trim() });
+      await send("/api/certs", { identity: formText(f, "identity").trim(), csr: formText(f, "csr").trim() });
       $("cert-msg").textContent = "Queued. The signer picks it up on its next pass.";
       ev.target.elements.csr.value = "";
       await loadCerts();

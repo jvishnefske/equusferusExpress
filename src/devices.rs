@@ -85,7 +85,7 @@ impl Db {
 
     pub async fn run<T: Send + 'static>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static) -> Result<T, ApiError> {
         let c = self.0.clone();
-        tokio::task::spawn_blocking(move || f(&c.lock().unwrap_or_else(|p| p.into_inner())))
+        tokio::task::spawn_blocking(move || f(&c.lock().unwrap_or_else(std::sync::PoisonError::into_inner)))
             .await
             .map_err(|e| ApiError::Internal(format!("db worker: {e}")))?
             .map_err(|e| ApiError::Internal(format!("db: {e}")))

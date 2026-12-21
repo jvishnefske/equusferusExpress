@@ -132,6 +132,178 @@ async fn run(app: AppState, p: Principal, session: zenoh::Session, ws: Ws) {
     Stats::down(&app.stats.zenoh_open);
 }
 
+fn ok(id: u64) -> Message {
+    Message::Text(json!({"op": "ok", "id": id}).to_string())
+}
+
+/// A key without wildcards, for a write; the error is the reply to send.
+fn plain_key(id: Option<u64>, k: &str, verb: &str) -> Result<KeyExpr<'static>, Message> {
+    match key(k) {
+        Ok(ke) if !ke.as_str().contains('*') => Ok(ke),
+        Ok(_) => Err(err(id, "bad_request", format!("{verb} needs a key without wildcards"))),
+        Err(e) => Err(err(id, "bad_request", e)),
+    }
+}
+
+/// Maps a policy refusal to the reply to send.
+fn denied(id: Option<u64>, e: ApiError) -> Message {
+    match e {
+        ApiError::Forbidden(m) => err(id, "forbidden", m),
+        other => err(id, "error", format!("{other:?}")),
+    }
+}
+
+/// The bytes of a put, decoded as its encoding says.
+fn put_bytes(id: Option<u64>, value: String, encoding: Option<&str>) -> Result<Vec<u8>, Message> {
+    match encoding {
+        None | Some("text") => Ok(value.into_bytes()),
+        Some("base64") => STANDARD.decode(value).map_err(|_| err(id, "bad_request", "value is not base64")),
+        Some(o) => Err(err(id, "bad_request", format!("encoding {o:?}: text or base64"))),
+    }
+}
+
+async fn handle_put(
+    app: &AppState,
+    p: &Principal,
+    session: &zenoh::Session,
+    (id, k, value, encoding): (Option<u64>, String, String, Option<String>),
+) -> Option<Message> {
+    let ke = match plain_key(id, &k, "put") {
+        Ok(ke) => ke,
+        Err(m) => return Some(m),
+    };
+    if let Err(e) = app.check(p, Action::ZenohPut, ke.as_str()) {
+        return Some(denied(id, e));
+    }
+    let bytes = match put_bytes(id, value, encoding.as_deref()) {
+        Ok(b) => b,
+        Err(m) => return Some(m),
+    };
+    match session.put(&ke, bytes).await {
+        Ok(()) => id.map(ok),
+        Err(e) => Some(err(id, "zenoh", e)),
+    }
+}
+
+async fn handle_delete(app: &AppState, p: &Principal, session: &zenoh::Session, id: Option<u64>, k: &str) -> Option<Message> {
+    let ke = match plain_key(id, k, "delete") {
+        Ok(ke) => ke,
+        Err(m) => return Some(m),
+    };
+    if let Err(e) = app.check(p, Action::ZenohPut, ke.as_str()) {
+        return Some(denied(id, e));
+    }
+    match session.delete(&ke).await {
+        Ok(()) => id.map(ok),
+        Err(e) => Some(err(id, "zenoh", e)),
+    }
+}
+
+/// What a subscriber's callback does with one sample: re-check its own key
+/// against the policy, then queue it for the socket.
+fn forward_sample(app: &AppState, p: &Principal, tx: &mpsc::Sender<Message>, id: u64, sample: &zenoh::sample::Sample) {
+    // The subscription was allowed; each sample's own key is
+    // checked too, so no policy change or overlap leaks one.
+    let k = sample.key_expr().as_str();
+    if !app.policy.allows(p, Action::ZenohSub, k) {
+        app.audit.record(p, Action::ZenohSub, k, false);
+        return;
+    }
+    let (value, encoding) = value_json(&sample.payload().to_bytes());
+    let kind = if sample.kind() == SampleKind::Delete { "delete" } else { "put" };
+    let m = json!({"op": "sample", "id": id, "key": k, "kind": kind, "value": value, "encoding": encoding});
+    if tx.try_send(Message::Text(m.to_string())).is_err() {
+        app.stats.zenoh_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+async fn handle_subscribe(
+    app: &AppState,
+    p: &Principal,
+    session: &zenoh::Session,
+    out: &mpsc::Sender<Message>,
+    subs: &mut HashMap<u64, zenoh::pubsub::Subscriber<()>>,
+    (id, k): (u64, &str),
+) -> Message {
+    if subs.contains_key(&id) {
+        return err(Some(id), "bad_request", "that id is already subscribed");
+    }
+    if subs.len() >= MAX_SUBSCRIPTIONS {
+        return err(Some(id), "bad_request", format!("at most {MAX_SUBSCRIPTIONS} subscriptions"));
+    }
+    let ke = match key(k) {
+        Ok(ke) => ke,
+        Err(e) => return err(Some(id), "bad_request", e),
+    };
+    if let Err(e) = app.check(p, Action::ZenohSub, ke.as_str()) {
+        return denied(Some(id), e);
+    }
+    let (tx, app2, p2) = (out.clone(), app.clone(), p.clone());
+    let sub = session.declare_subscriber(&ke).callback(move |sample| forward_sample(&app2, &p2, &tx, id, &sample)).await;
+    match sub {
+        Ok(s) => {
+            subs.insert(id, s);
+            ok(id)
+        }
+        Err(e) => err(Some(id), "zenoh", e),
+    }
+}
+
+/// One reply (or error reply) from a get, as the JSON to send; `None` when
+/// the policy hides it.
+fn reply_json(app: &AppState, p: &Principal, id: u64, reply: &zenoh::query::Reply) -> Option<Value> {
+    match reply.result() {
+        Ok(sample) => {
+            let k = sample.key_expr().as_str();
+            if !app.policy.allows(p, Action::ZenohGet, k) {
+                app.audit.record(p, Action::ZenohGet, k, false);
+                return None;
+            }
+            let (value, encoding) = value_json(&sample.payload().to_bytes());
+            Some(json!({"op": "reply", "id": id, "key": k, "value": value, "encoding": encoding}))
+        }
+        Err(e) => {
+            let (value, encoding) = value_json(&e.payload().to_bytes());
+            Some(json!({"op": "reply_error", "id": id, "value": value, "encoding": encoding}))
+        }
+    }
+}
+
+fn handle_get(
+    app: &AppState,
+    p: &Principal,
+    session: &zenoh::Session,
+    out: &mpsc::Sender<Message>,
+    (id, k, timeout_ms): (u64, &str, Option<u64>),
+) -> Option<Message> {
+    let ke = match key(k) {
+        Ok(ke) => ke,
+        Err(e) => return Some(err(Some(id), "bad_request", e)),
+    };
+    if let Err(e) = app.check(p, Action::ZenohGet, ke.as_str()) {
+        return Some(denied(Some(id), e));
+    }
+    let timeout = timeout_ms.map(Duration::from_millis).unwrap_or(Duration::from_secs(5)).min(MAX_GET_TIMEOUT);
+    let (tx, app2, p2, session) = (out.clone(), app.clone(), p.clone(), session.clone());
+    tokio::spawn(async move {
+        let replies = match session.get(&ke).timeout(timeout).await {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = tx.send(err(Some(id), "zenoh", e)).await;
+                return;
+            }
+        };
+        while let Ok(reply) = replies.recv_async().await {
+            let Some(m) = reply_json(&app2, &p2, id, &reply) else { continue };
+            if tx.send(Message::Text(m.to_string())).await.is_err() {
+                return;
+            }
+        }
+        let _ = tx.send(Message::Text(json!({"op": "done", "id": id}).to_string())).await;
+    });
+    None
+}
+
 async fn handle(
     app: &AppState,
     p: &Principal,
@@ -140,134 +312,14 @@ async fn handle(
     subs: &mut HashMap<u64, zenoh::pubsub::Subscriber<()>>,
     req: Req,
 ) -> Option<Message> {
-    let denied = |id, e: ApiError| match e {
-        ApiError::Forbidden(m) => err(id, "forbidden", m),
-        other => err(id, "error", format!("{other:?}")),
-    };
     match req {
-        Req::Put { id, key: k, value, encoding } => {
-            let ke = match key(&k) {
-                Ok(ke) if !ke.as_str().contains('*') => ke,
-                Ok(_) => return Some(err(id, "bad_request", "put needs a key without wildcards")),
-                Err(e) => return Some(err(id, "bad_request", e)),
-            };
-            if let Err(e) = app.check(p, Action::ZenohPut, ke.as_str()) {
-                return Some(denied(id, e));
-            }
-            let bytes = match encoding.as_deref() {
-                None | Some("text") => value.into_bytes(),
-                Some("base64") => match STANDARD.decode(value) {
-                    Ok(b) => b,
-                    Err(_) => return Some(err(id, "bad_request", "value is not base64")),
-                },
-                Some(o) => return Some(err(id, "bad_request", format!("encoding {o:?}: text or base64"))),
-            };
-            match session.put(&ke, bytes).await {
-                Ok(()) => id.map(|id| Message::Text(json!({"op": "ok", "id": id}).to_string())),
-                Err(e) => Some(err(id, "zenoh", e)),
-            }
-        }
-        Req::Delete { id, key: k } => {
-            let ke = match key(&k) {
-                Ok(ke) if !ke.as_str().contains('*') => ke,
-                Ok(_) => return Some(err(id, "bad_request", "delete needs a key without wildcards")),
-                Err(e) => return Some(err(id, "bad_request", e)),
-            };
-            if let Err(e) = app.check(p, Action::ZenohPut, ke.as_str()) {
-                return Some(denied(id, e));
-            }
-            match session.delete(&ke).await {
-                Ok(()) => id.map(|id| Message::Text(json!({"op": "ok", "id": id}).to_string())),
-                Err(e) => Some(err(id, "zenoh", e)),
-            }
-        }
-        Req::Subscribe { id, key: k } => {
-            if subs.contains_key(&id) {
-                return Some(err(Some(id), "bad_request", "that id is already subscribed"));
-            }
-            if subs.len() >= MAX_SUBSCRIPTIONS {
-                return Some(err(Some(id), "bad_request", format!("at most {MAX_SUBSCRIPTIONS} subscriptions")));
-            }
-            let ke = match key(&k) {
-                Ok(ke) => ke,
-                Err(e) => return Some(err(Some(id), "bad_request", e)),
-            };
-            if let Err(e) = app.check(p, Action::ZenohSub, ke.as_str()) {
-                return Some(denied(Some(id), e));
-            }
-            let (tx, app2, p2) = (out.clone(), app.clone(), p.clone());
-            let sub = session
-                .declare_subscriber(&ke)
-                .callback(move |sample| {
-                    // The subscription was allowed; each sample's own key is
-                    // checked too, so no policy change or overlap leaks one.
-                    let k = sample.key_expr().as_str();
-                    if !app2.policy.allows(&p2, Action::ZenohSub, k) {
-                        app2.audit.record(&p2, Action::ZenohSub, k, false);
-                        return;
-                    }
-                    let (value, encoding) = value_json(&sample.payload().to_bytes());
-                    let kind = if sample.kind() == SampleKind::Delete { "delete" } else { "put" };
-                    let m = json!({"op": "sample", "id": id, "key": sample.key_expr().as_str(),
-                                   "kind": kind, "value": value, "encoding": encoding});
-                    if tx.try_send(Message::Text(m.to_string())).is_err() {
-                        app2.stats.zenoh_dropped.fetch_add(1, Ordering::Relaxed);
-                    }
-                })
-                .await;
-            match sub {
-                Ok(s) => {
-                    subs.insert(id, s);
-                    Some(Message::Text(json!({"op": "ok", "id": id}).to_string()))
-                }
-                Err(e) => Some(err(Some(id), "zenoh", e)),
-            }
-        }
+        Req::Put { id, key: k, value, encoding } => handle_put(app, p, session, (id, k, value, encoding)).await,
+        Req::Delete { id, key: k } => handle_delete(app, p, session, id, &k).await,
+        Req::Subscribe { id, key: k } => Some(handle_subscribe(app, p, session, out, subs, (id, &k)).await),
         Req::Unsubscribe { id } => match subs.remove(&id) {
-            Some(_) => Some(Message::Text(json!({"op": "ok", "id": id}).to_string())),
+            Some(_) => Some(ok(id)),
             None => Some(err(Some(id), "bad_request", "no such subscription")),
         },
-        Req::Get { id, key: k, timeout_ms } => {
-            let ke = match key(&k) {
-                Ok(ke) => ke,
-                Err(e) => return Some(err(Some(id), "bad_request", e)),
-            };
-            if let Err(e) = app.check(p, Action::ZenohGet, ke.as_str()) {
-                return Some(denied(Some(id), e));
-            }
-            let timeout = timeout_ms.map(Duration::from_millis).unwrap_or(Duration::from_secs(5)).min(MAX_GET_TIMEOUT);
-            let (tx, app2, p2, session) = (out.clone(), app.clone(), p.clone(), session.clone());
-            tokio::spawn(async move {
-                let replies = match session.get(&ke).timeout(timeout).await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let _ = tx.send(err(Some(id), "zenoh", e)).await;
-                        return;
-                    }
-                };
-                while let Ok(reply) = replies.recv_async().await {
-                    let m = match reply.result() {
-                        Ok(sample) => {
-                            let k = sample.key_expr().as_str();
-                            if !app2.policy.allows(&p2, Action::ZenohGet, k) {
-                                app2.audit.record(&p2, Action::ZenohGet, k, false);
-                                continue;
-                            }
-                            let (value, encoding) = value_json(&sample.payload().to_bytes());
-                            json!({"op": "reply", "id": id, "key": k, "value": value, "encoding": encoding})
-                        }
-                        Err(e) => {
-                            let (value, encoding) = value_json(&e.payload().to_bytes());
-                            json!({"op": "reply_error", "id": id, "value": value, "encoding": encoding})
-                        }
-                    };
-                    if tx.send(Message::Text(m.to_string())).await.is_err() {
-                        return;
-                    }
-                }
-                let _ = tx.send(Message::Text(json!({"op": "done", "id": id}).to_string())).await;
-            });
-            None
-        }
+        Req::Get { id, key: k, timeout_ms } => handle_get(app, p, session, out, (id, &k, timeout_ms)),
     }
 }

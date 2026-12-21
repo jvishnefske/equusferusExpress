@@ -294,7 +294,7 @@ impl KeyStore {
     {
         let me = self.clone();
         tokio::task::spawn_blocking(move || {
-            let mut g = me.chip.lock().unwrap_or_else(|p| p.into_inner());
+            let mut g = me.chip.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             f(g.as_mut())
         })
         .await
@@ -390,7 +390,7 @@ mod tests {
             eprintln!("skipped: EQUUS_TEST_PKCS11_MODULE not set");
             return;
         };
-        let _one = PKCS11.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = PKCS11.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let module = Path::new(&module);
         let label = format!("auto-{}", std::process::id());
         let mut first = Pkcs11Chip::open(module, Some(&label), "4321", Some("8765")).unwrap();
@@ -416,7 +416,7 @@ mod tests {
             eprintln!("skipped: EQUUS_TEST_PKCS11_MODULE not set");
             return;
         };
-        let _one = PKCS11.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = PKCS11.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let token = std::env::var("EQUUS_TEST_PKCS11_TOKEN").ok();
         let pin = std::env::var("EQUUS_TEST_PKCS11_PIN").unwrap_or_else(|_| "1234".into());
         let mut chip = Pkcs11Chip::open(Path::new(&module), token.as_deref(), &pin, None).unwrap();

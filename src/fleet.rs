@@ -332,7 +332,7 @@ impl Fleet {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Node>> {
-        self.nodes.lock().unwrap_or_else(|p| p.into_inner())
+        self.nodes.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn save(&self, nodes: &BTreeMap<String, Node>) {
