@@ -64,3 +64,4 @@ letsencrypt
 /result
 /result-*
 .idea/
+lcov.info
