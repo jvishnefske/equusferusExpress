@@ -68,7 +68,7 @@ class H(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         if u.path == "/.well-known/openid-configuration":
-            return self.send_json(200, {
+            self.send_json(200, {
                 "issuer": ISSUER,
                 "authorization_endpoint": ISSUER + "/authorize",
                 "token_endpoint": ISSUER + "/token",
@@ -78,15 +78,18 @@ class H(BaseHTTPRequestHandler):
                 "code_challenge_methods_supported": ["S256"],
                 "id_token_signing_alg_values_supported": ["ES256"],
             })
+            return
         if u.path == "/jwks":
             n = KEY.public_key().public_numbers()
-            return self.send_json(200, {"keys": [{
+            self.send_json(200, {"keys": [{
                 "kty": "EC", "crv": "P-256", "kid": KID, "alg": "ES256", "use": "sig",
                 "x": b64u(n.x.to_bytes(32, "big")), "y": b64u(n.y.to_bytes(32, "big")),
             }]})
+            return
         if u.path == "/authorize":
             if q.get("code_challenge_method") != "S256" or not q.get("code_challenge"):
-                return self.send_json(400, {"error": "invalid_request", "error_description": "PKCE S256 required"})
+                self.send_json(400, {"error": "invalid_request", "error_description": "PKCE S256 required"})
+                return
             code = secrets.token_urlsafe(16)
             CODES[code] = {**q, "user": q.get("login_hint", "admin")}
             loc = q["redirect_uri"] + "?" + urlencode({"code": code, "state": q["state"]})
@@ -99,10 +102,12 @@ class H(BaseHTTPRequestHandler):
             claims = claims_for(q.get("user", "admin"), q.get("aud", "equus"), **extra)
             token = jwt(claims)
             ISSUED[token] = claims
-            return self.send_json(200, {"access_token": token})
+            self.send_json(200, {"access_token": token})
+            return
         if u.path == "/revoke":  # test shortcut: the token's session ends
             ISSUED.pop(q.get("token", ""), None)
-            return self.send_json(200, {})
+            self.send_json(200, {})
+            return
         self.send_json(404, {"error": "not_found"})
 
     def do_POST(self):  # noqa: N802
@@ -111,17 +116,22 @@ class H(BaseHTTPRequestHandler):
         if urlparse(self.path).path == "/introspect":  # RFC 7662
             want = "Basic " + base64.b64encode(":".join(CLIENT).encode()).decode()
             if self.headers.get("authorization") != want:
-                return self.send_json(401, {"error": "invalid_client"})
+                self.send_json(401, {"error": "invalid_client"})
+                return
             claims = ISSUED.get(f.get("token", ""))
-            return self.send_json(200, {"active": True, **claims} if claims else {"active": False})
+            self.send_json(200, {"active": True, **claims} if claims else {"active": False})
+            return
         if urlparse(self.path).path != "/token" or f.get("grant_type") != "authorization_code":
-            return self.send_json(400, {"error": "unsupported_grant_type"})
+            self.send_json(400, {"error": "unsupported_grant_type"})
+            return
         c = CODES.pop(f.get("code", ""), None)
         if not c or c["redirect_uri"] != f.get("redirect_uri") or c["client_id"] != f.get("client_id"):
-            return self.send_json(400, {"error": "invalid_grant"})
+            self.send_json(400, {"error": "invalid_grant"})
+            return
         verifier = f.get("code_verifier", "")
         if b64u(hashlib.sha256(verifier.encode()).digest()) != c["code_challenge"]:
-            return self.send_json(400, {"error": "invalid_grant", "error_description": "PKCE verifier mismatch"})
+            self.send_json(400, {"error": "invalid_grant", "error_description": "PKCE verifier mismatch"})
+            return
         self.send_json(200, {
             "token_type": "Bearer",
             "id_token": jwt(claims_for(c["user"], c["client_id"], nonce=c["nonce"])),

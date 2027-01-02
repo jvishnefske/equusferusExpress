@@ -341,7 +341,7 @@ mod tests {
     #[test]
     fn uuids_are_version_4_and_recognised() {
         let u = uuid();
-        assert!(is_uuid(&u), "{u}");
+        assert!(is_uuid(&u), "uuid() is not in the lowercase hyphenated form");
         assert_eq!(&u[14..15], "4");
         assert_ne!(u, uuid());
         for bad in

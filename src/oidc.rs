@@ -495,17 +495,17 @@ mod tests {
 
     #[test]
     fn an_id_token_for_another_client_or_login_is_refused() {
-        let ok = json!({"aud": "admin", "nonce": "n1"});
-        assert_eq!(id_token_refusal(&ok, "admin", "n1"), None);
-        assert_eq!(id_token_refusal(&json!({"aud": ["admin", "other"], "azp": "admin", "nonce": "n1"}), "admin", "n1"), None);
-        assert_eq!(id_token_refusal(&json!({"aud": ["admin", "other"], "nonce": "n1"}), "admin", "n1"), Some("wrong authorized party"));
-        assert_eq!(
-            id_token_refusal(&json!({"aud": "admin", "azp": "other", "nonce": "n1"}), "admin", "n1"),
-            Some("wrong authorized party")
-        );
-        assert_eq!(id_token_refusal(&json!({"aud": "admin", "azp": 7, "nonce": "n1"}), "admin", "n1"), Some("wrong authorized party"));
-        assert_eq!(id_token_refusal(&json!({"aud": "admin", "nonce": "n2"}), "admin", "n1"), Some("wrong nonce"));
-        assert_eq!(id_token_refusal(&json!({"aud": "admin"}), "admin", "n1"), Some("wrong nonce"));
+        // Each login has its own nonce, as `login` makes them.
+        let (n1, n2) = (random_token(), random_token());
+        let n1 = n1.as_str();
+        let ok = json!({"aud": "admin", "nonce": n1});
+        assert_eq!(id_token_refusal(&ok, "admin", n1), None);
+        assert_eq!(id_token_refusal(&json!({"aud": ["admin", "other"], "azp": "admin", "nonce": n1}), "admin", n1), None);
+        assert_eq!(id_token_refusal(&json!({"aud": ["admin", "other"], "nonce": n1}), "admin", n1), Some("wrong authorized party"));
+        assert_eq!(id_token_refusal(&json!({"aud": "admin", "azp": "other", "nonce": n1}), "admin", n1), Some("wrong authorized party"));
+        assert_eq!(id_token_refusal(&json!({"aud": "admin", "azp": 7, "nonce": n1}), "admin", n1), Some("wrong authorized party"));
+        assert_eq!(id_token_refusal(&json!({"aud": "admin", "nonce": n2}), "admin", n1), Some("wrong nonce"));
+        assert_eq!(id_token_refusal(&json!({"aud": "admin"}), "admin", n1), Some("wrong nonce"));
     }
 
     #[test]

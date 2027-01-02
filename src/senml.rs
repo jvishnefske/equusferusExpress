@@ -10,14 +10,19 @@
 //! reader does not know whose label ends in `_` must be understood, so the
 //! pack is refused, as is a `bver` newer than 10.
 
+use serde::de::{Deserialize, Deserializer, IgnoredAny, SeqAccess, Visitor};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::marker::PhantomData;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_RECORDS: usize = 1000;
 /// The largest pack /api/senml takes: room for MAX_RECORDS ordinary
 /// records, and a bound on what decoding one costs.
 pub const MAX_BODY: usize = 256 * 1024;
+/// Nesting a CBOR pack may have: the array, a record's map and its values (the
+/// decoder's own default allows 256).
+const CBOR_DEPTH: usize = 8;
 const SUPPORTED_VERSION: i64 = 10;
 const RELATIVE_LIMIT: f64 = 268_435_456.0; // 2^28 s
 
@@ -86,14 +91,62 @@ fn too_many(n: usize) -> Result<(), Error> {
     Ok(())
 }
 
+/// A pack as decoded: its records, or how many there were when there are too many.
+enum Pack<R> {
+    Records(Vec<R>),
+    TooMany(usize),
+}
+
+/// Decodes a pack record by record (RFC 8428's array of records): at most
+/// MAX_RECORDS are kept, and the records past them are only counted, never built.
+impl<'de, R: Deserialize<'de>> Deserialize<'de> for Pack<R> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Records<R>(PhantomData<R>);
+
+        impl<'de, R: Deserialize<'de>> Visitor<'de> for Records<R> {
+            type Value = Pack<R>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an array of records")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Pack<R>, A::Error> {
+                let mut kept = Vec::new();
+                while kept.len() < MAX_RECORDS {
+                    match seq.next_element()? {
+                        Some(r) => kept.push(r),
+                        None => return Ok(Pack::Records(kept)),
+                    }
+                }
+                let mut n = kept.len();
+                while seq.next_element::<IgnoredAny>()?.is_some() {
+                    n += 1;
+                }
+                Ok(if n > MAX_RECORDS { Pack::TooMany(n) } else { Pack::Records(kept) })
+            }
+        }
+
+        d.deserialize_seq(Records(PhantomData))
+    }
+}
+
+fn records<R>(pack: Pack<R>) -> Result<Vec<R>, Error> {
+    match pack {
+        Pack::Records(r) => Ok(r),
+        Pack::TooMany(n) => too_many(n).map(|()| Vec::new()),
+    }
+}
+
 pub fn parse_json(body: &[u8]) -> Result<Vec<Fields>, Error> {
     if body.len() > MAX_BODY {
         return err(format!("a pack is at most {MAX_BODY} bytes"));
     }
-    let v: Value = serde_json::from_slice(body).map_err(|e| Error(format!("not JSON: {e}")))?;
-    let Value::Array(records) = v else { return err("a pack is a JSON array of records") };
-    too_many(records.len())?;
-    records
+    let mut de = serde_json::Deserializer::from_slice(body);
+    let pack = Pack::<Value>::deserialize(&mut de).and_then(|p| de.end().map(|()| p)).map_err(|e| match e.classify() {
+        serde_json::error::Category::Data => Error("a pack is a JSON array of records".into()),
+        _ => Error(format!("not JSON: {e}")),
+    })?;
+    records(pack)?
         .into_iter()
         .map(|r| match r {
             Value::Object(o) => Ok(o.into_iter().collect()),
@@ -108,9 +161,11 @@ pub fn parse_cbor(body: &[u8]) -> Result<Vec<Fields>, Error> {
         return err(format!("a pack is at most {MAX_BODY} bytes"));
     }
     use ciborium::value::Value as C;
-    let v: C = ciborium::de::from_reader(body).map_err(|e| Error(format!("not CBOR: {e}")))?;
-    let C::Array(records) = v else { return err("a pack is a CBOR array of records") };
-    too_many(records.len())?;
+    let pack: Pack<C> = ciborium::de::from_reader_with_recursion_limit(body, CBOR_DEPTH).map_err(|e| match e {
+        ciborium::de::Error::Semantic(_, m) if m.starts_with("invalid type") => Error("a pack is a CBOR array of records".into()),
+        e => Error(format!("not CBOR: {e}")),
+    })?;
+    let records = records(pack)?;
     let mut out = Vec::with_capacity(records.len());
     for r in records {
         let C::Map(pairs) = r else { return err("a record is a CBOR map") };
@@ -450,5 +505,44 @@ mod tests {
             C::Array(vec![C::Map(vec![(C::Integer((-300).into()), C::Integer(1.into())), (C::Integer(2.into()), C::Integer(1.into()))])]);
         ciborium::ser::into_writer(&bad, &mut must).unwrap();
         assert!(parse_cbor(&must).unwrap_err().0.contains("must-understand"));
+    }
+
+    #[test]
+    fn a_pack_is_counted_record_by_record() {
+        let record = r#"{"n":"a","v":1}"#;
+        let full = format!("[{}]", vec![record; MAX_RECORDS].join(","));
+        assert_eq!(parse_json(full.as_bytes()).unwrap().len(), MAX_RECORDS, "exactly the limit is a pack");
+        let over = format!("[{}]", vec![record; MAX_RECORDS + 2].join(","));
+        assert_eq!(parse_json(over.as_bytes()), Err(Error(format!("{} records: at most {MAX_RECORDS} per pack", MAX_RECORDS + 2))));
+        // The records past the limit are only skipped, so their syntax still counts.
+        assert!(parse_json(format!("{}, {{", &over[..over.len() - 1]).as_bytes()).unwrap_err().0.starts_with("not JSON"));
+        assert_eq!(parse_json(br#"[{"n":"a","v":1}] []"#).unwrap_err().0.split(':').next(), Some("not JSON"), "one pack per body");
+        for not_a_pack in [&br#"{"n":"a","v":1}"#[..], b"7", b"\"x\"", b"null"] {
+            assert_eq!(parse_json(not_a_pack), Err(Error("a pack is a JSON array of records".into())));
+        }
+        assert_eq!(parse_json(b"[7]"), Err(Error("a record is a JSON object".into())));
+    }
+
+    #[test]
+    fn a_cbor_pack_is_counted_and_shallow() {
+        use ciborium::value::Value as C;
+        let record = C::Map(vec![(C::Integer(0.into()), C::Text("a".into())), (C::Integer(2.into()), C::Integer(1.into()))]);
+        let encode = |v: &C| {
+            let mut buf = Vec::new();
+            ciborium::ser::into_writer(v, &mut buf).unwrap();
+            buf
+        };
+        let full = encode(&C::Array(vec![record.clone(); MAX_RECORDS]));
+        assert_eq!(parse_cbor(&full).unwrap().len(), MAX_RECORDS);
+        let over = encode(&C::Array(vec![record.clone(); MAX_RECORDS + 1]));
+        assert_eq!(parse_cbor(&over), Err(Error(format!("{} records: at most {MAX_RECORDS} per pack", MAX_RECORDS + 1))));
+        assert_eq!(parse_cbor(&encode(&record)), Err(Error("a pack is a CBOR array of records".into())));
+        // A record value nested past CBOR_DEPTH is refused by the decoder itself.
+        let mut nested = C::Integer(1.into());
+        for _ in 0..CBOR_DEPTH {
+            nested = C::Array(vec![nested]);
+        }
+        let deep = encode(&C::Array(vec![C::Map(vec![(C::Integer(0.into()), nested)])]));
+        assert!(parse_cbor(&deep).unwrap_err().0.starts_with("not CBOR"));
     }
 }

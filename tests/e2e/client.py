@@ -10,6 +10,7 @@ import os
 import ssl
 import sys
 import time
+from pathlib import Path
 from urllib.parse import quote, urlparse
 
 import websockets
@@ -351,7 +352,7 @@ def sensors(admin):
                                     attrs = {a["key"]: a["value"].get("stringValue") for a in dp.get("attributes", [])}
                                     seen[m["name"]] = (dp.get("asDouble"), m.get("unit"), attrs.get("device.id"))
         except FileNotFoundError:
-            pass
+            pass  # the collector has not written its file yet: poll again
         if len(seen) >= 4:
             break
         time.sleep(0.25)
@@ -368,9 +369,9 @@ def sensors(admin):
 def console(cookie):
     print("the owner's console: certificate requests, the signer, enrolment, metrics")
     page = {"cookie": cookie, "origin": ORIGIN}
-    signer = {"authorization": "Bearer " + open(f"{D}/signer.token").read().strip()}
-    scraper = {"authorization": "Bearer " + open(f"{D}/metrics.token").read().strip()}
-    csr = open(f"{D}/console.csr").read()
+    signer = {"authorization": "Bearer " + Path(f"{D}/signer.token").read_text().strip()}
+    scraper = {"authorization": "Bearer " + Path(f"{D}/metrics.token").read_text().strip()}
+    csr = Path(f"{D}/console.csr").read_text()
 
     s, _, j = call("POST", "/api/certs", body={"identity": "console-1", "csr": csr}, headers=page)
     check("the owner queues a certificate request", s == 201 and j.get("status") == "pending", j)
@@ -387,7 +388,7 @@ def console(cookie):
     check("the claim hands out the request", s == 200 and j.get("csr", "").strip() == csr.strip(), j)
     s, _, _ = call("POST", "/api/signer/claim", body={"rid": rid}, headers=signer)
     check("a second claim is refused", s == 409, s)
-    cert = open(f"{D}/sensor-7.crt").read()  # any certificate: the console stores what the signer posts
+    cert = Path(f"{D}/sensor-7.crt").read_text()  # any certificate: the console stores what the signer posts
     s, _, j = call("POST", "/api/signer/result", body={"rid": rid, "status": "issued", "certificate": cert, "serial": "0A"}, headers=signer)
     check("the signer posts the certificate", s == 200 and j.get("status") == "issued", j)
     s, h, body = call("GET", f"/api/certs/{rid}/cert.pem", headers=page)
@@ -397,14 +398,14 @@ def console(cookie):
     def operator(user="admin", azp="mwctl", aud="equus-admin"):
         _, _, j = call("GET", f"/issue?user={user}&aud={aud}&azp={azp}", host="127.0.0.1", port=IDP)
         return j["access_token"]
-    tool_csr = open(f"{D}/tool-e2e.csr").read()
+    tool_csr = Path(f"{D}/tool-e2e.csr").read_text()
     body = {"cn": "tool-e2e", "csr": tool_csr, "profile": "tool", "request_id": "0123abcd-0123-4abc-8abc-0123456789ab"}
     token = operator()
     s, _, j = call("POST", "/api/enroll", body=body, headers={"authorization": f"Bearer {token}"})
     check("an operator enrols a tool certificate", s == 200 and "BEGIN CERTIFICATE" in j.get("certificate", "") and j.get("ca") and j.get("serial"), j)
     if s == 200:
-        open(f"{D}/tool-e2e.crt", "w").write(j["certificate"])
-        open(f"{D}/tool-e2e.ca", "w").write(j["ca"])
+        Path(f"{D}/tool-e2e.crt").write_text(j["certificate"])
+        Path(f"{D}/tool-e2e.ca").write_text(j["ca"])
     s, _, again = call("POST", "/api/enroll", body=body, headers={"authorization": f"Bearer {token}"})
     check("a retry with the same request_id gets the same certificate", s == 200 and again == j, s)
     s, _, _ = call("POST", "/api/enroll", body={**body, "cn": "tool-other"}, headers={"authorization": f"Bearer {token}"})

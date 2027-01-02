@@ -837,7 +837,8 @@ async fn no_token_pin_or_secret_appears_in_the_server_log_or_the_journal() {
     let log = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
     assert!(log.contains("enroll refused from") && log.contains("the CA tool failed"), "the log was captured:\n{log}");
     let journal = kit.audit_log();
-    for secret in [
+    // Failures name a secret by its place in this list, never by its value.
+    for (place, secret) in [
         good.as_str(),
         refused.as_str(),
         "made-up-token-1122",
@@ -852,9 +853,12 @@ async fn no_token_pin_or_secret_appears_in_the_server_log_or_the_journal() {
         "binding-value-6677",
         owner.as_str(),
         "secret detail",
-    ] {
-        assert!(!log.contains(secret), "{secret} in the server log:\n{log}");
-        assert!(!journal.contains(secret), "{secret} in the journal:\n{journal}");
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(!log.contains(secret), "secret {place} of the list is in the server log");
+        assert!(!journal.contains(secret), "secret {place} of the list is in the journal");
     }
     let _ = ORIGIN;
 }

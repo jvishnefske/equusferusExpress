@@ -28,6 +28,7 @@ use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Extension;
+use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -180,11 +181,53 @@ pub fn plan(body: &Value, router_names: &[String]) -> Result<Plan, Refusal> {
     }
 }
 
+/// Members a request body may have: every endpoint reads a handful.
+pub const MAX_MEMBERS: usize = 32;
+
+/// A request body as decoded: its members, or none kept when there are too many.
+enum BodyObject {
+    Members(serde_json::Map<String, Value>),
+    TooMany,
+}
+
+/// Decodes a body member by member: at most MAX_MEMBERS are kept, and the
+/// members past them are skipped, never built.
+impl<'de> Deserialize<'de> for BodyObject {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Members;
+
+        impl<'de> Visitor<'de> for Members {
+            type Value = BodyObject;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<BodyObject, A::Error> {
+                let mut members = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if members.len() == MAX_MEMBERS && !members.contains_key(&key) {
+                        map.next_value::<IgnoredAny>()?;
+                        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                        return Ok(BodyObject::TooMany);
+                    }
+                    members.insert(key, map.next_value()?);
+                }
+                Ok(BodyObject::Members(members))
+            }
+        }
+
+        d.deserialize_map(Members)
+    }
+}
+
 /// The body as a JSON object, or the refusal.
 pub fn json_object(body: &[u8]) -> Result<Value, Refusal> {
-    match serde_json::from_slice::<Value>(body) {
-        Ok(v @ Value::Object(_)) => Ok(v),
-        Ok(_) => Err(bad("the body must be a JSON object")),
+    let mut de = serde_json::Deserializer::from_slice(body);
+    match BodyObject::deserialize(&mut de).and_then(|b| de.end().map(|()| b)) {
+        Ok(BodyObject::Members(m)) => Ok(Value::Object(m)),
+        Ok(BodyObject::TooMany) => Err(bad(format!("the body has more than {MAX_MEMBERS} members"))),
+        Err(e) if e.is_data() => Err(bad("the body must be a JSON object")),
         Err(_) => Err(bad("bad body")),
     }
 }
@@ -640,6 +683,17 @@ mod tests {
             let r = json_object(body).unwrap_err();
             assert_eq!((r.0.as_u16(), r.1.as_str()), (400, msg));
         }
+        let members = |n: usize| format!("{{{}}}", (0..n).map(|i| format!("\"k{i}\": {i}")).collect::<Vec<_>>().join(","));
+        assert_eq!(json_object(members(MAX_MEMBERS).as_bytes()).unwrap().as_object().unwrap().len(), MAX_MEMBERS);
+        let r = json_object(members(MAX_MEMBERS + 1).as_bytes()).unwrap_err();
+        assert_eq!((r.0.as_u16(), r.1), (400, format!("the body has more than {MAX_MEMBERS} members")));
+        // A repeated member replaces the earlier one (as before), so it never counts twice.
+        let again = format!("{}, \"k0\": \"last\"}}", &members(MAX_MEMBERS)[..members(MAX_MEMBERS).len() - 1]);
+        assert_eq!(json_object(again.as_bytes()).unwrap()["k0"], "last");
+        // The skipped members are still parsed: a broken one is a bad body, not a long one.
+        let broken = format!("{}, \"x\": }}", &members(MAX_MEMBERS + 1)[..members(MAX_MEMBERS + 1).len() - 1]);
+        assert_eq!(json_object(broken.as_bytes()).unwrap_err().1, "bad body");
+        assert_eq!(json_object(b"{} {}").unwrap_err().1, "bad body", "one object per body");
         let csr = "-----BEGIN CERTIFICATE REQUEST-----\nMIIB\n-----END CERTIFICATE REQUEST-----\n";
         assert!(csr_ok(csr));
         assert!(!csr_ok("-----BEGIN CERTIFICATE REQUEST----------END CERTIFICATE REQUEST-----"));
