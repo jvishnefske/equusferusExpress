@@ -15,6 +15,13 @@ on:
   pull_request:
     branches: [ "main", "dev"]
 
+concurrency:
+  # A newer push to a pull request cancels that pull request's older run. Every
+  # other run (branch push, schedule, manual) is in a group of its own and is
+  # never cancelled.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   # Use docker.io for Docker Hub if empty
   REGISTRY: ghcr.io
